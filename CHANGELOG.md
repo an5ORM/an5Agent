@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.1] - 2026-11-28
+
+### Added
+- `generateClientCode` now emits Java, Kotlin and Swift in addition to TypeScript, Python, .NET, Go and Rust, using the project's schema and generated API context.
+
 ## [0.3.0] - 2026-10-04
 
 ### Added
@@ -9,8 +14,6 @@
 ## [0.2.2] - 2026-10-03
 
 - Harden SELECT validation and support database introspection across providers.
-
-## [Unreleased]
 
 ### Fixed
 - **`an5_query_database` accepted statements it meant to reject** — the
