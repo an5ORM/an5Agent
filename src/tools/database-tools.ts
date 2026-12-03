@@ -3,11 +3,117 @@ import { assertSelectQuery } from './select-query';
 import { z } from 'zod';
 import type { Tool } from './tool-types';
 import { loadMetadata } from './metadata';
+import { parseModels, resolveSchemaDir } from './schema-tools';
+
+export interface TableIndexInfo {
+  name: string;
+  columns: string[];
+  isUnique: boolean;
+  isPrimary: boolean;
+}
 
 export interface DatabaseAdapter {
   exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]>;
   describe?(table: string, schema?: string): Promise<any[]>;
+  describeIndexes?(table: string, schema?: string): Promise<TableIndexInfo[]>;
   version(): Promise<{ version: string; dbName: string }>;
+}
+
+async function describeTableIndexes(adapter: any, table: string, schema?: string): Promise<TableIndexInfo[]> {
+  try {
+    if (adapter.dialect === 'sqlite') {
+      const idxRows = await adapter.exec(
+        'SELECT name, [unique] AS is_unique, origin FROM pragma_index_list(@p_0)',
+        { p_0: table },
+      );
+      const indexes: TableIndexInfo[] = [];
+      for (const idx of idxRows) {
+        const colRows = await adapter.exec(
+          'SELECT name FROM pragma_index_info(@p_0) ORDER BY seqno',
+          { p_0: idx.name },
+        );
+        const columns = colRows.map((c: any) => String(c.name)).filter(Boolean);
+        if (columns.length > 0) {
+          indexes.push({
+            name: String(idx.name),
+            columns,
+            isUnique: Number(idx.is_unique) === 1,
+            isPrimary: String(idx.origin) === 'pk',
+          });
+        }
+      }
+      return indexes;
+    }
+
+    if (adapter.dialect === 'mssql') {
+      const targetSchema = schema || 'dbo';
+      const rows = await adapter.exec(
+        `SELECT i.name AS index_name, i.is_unique, i.is_primary_key, c.name AS column_name
+         FROM sys.indexes i
+         JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+         JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+         JOIN sys.tables t ON t.object_id = i.object_id
+         JOIN sys.schemas s ON s.schema_id = t.schema_id
+         WHERE t.name = @p_0 AND s.name = @p_1 AND i.name IS NOT NULL AND ic.is_included_column = 0
+         ORDER BY i.name, ic.key_ordinal`,
+        { p_0: table, p_1: targetSchema },
+      );
+      return groupIndexRows(rows);
+    }
+
+    if (adapter.dialect === 'postgres') {
+      const targetSchema = schema || 'public';
+      const rows = await adapter.exec(
+        `SELECT i.relname AS index_name, ix.indisunique AS is_unique, ix.indisprimary AS is_primary_key, a.attname AS column_name
+         FROM pg_class t
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         JOIN pg_index ix ON ix.indrelid = t.oid
+         JOIN pg_class i ON i.oid = ix.indexrelid
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
+         WHERE t.relname = @p_0 AND n.nspname = @p_1
+         ORDER BY i.relname, array_position(ix.indkey, a.attnum)`,
+        { p_0: table, p_1: targetSchema },
+      );
+      return groupIndexRows(rows);
+    }
+
+    if (adapter.dialect === 'mysql') {
+      const schemaFilter = schema ? '@p_1' : 'DATABASE()';
+      const rows = await adapter.exec(
+        `SELECT INDEX_NAME AS index_name, CASE WHEN NON_UNIQUE = 0 THEN 1 ELSE 0 END AS is_unique,
+                CASE WHEN INDEX_NAME = 'PRIMARY' THEN 1 ELSE 0 END AS is_primary_key,
+                COLUMN_NAME AS column_name
+         FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_NAME = @p_0 AND TABLE_SCHEMA = ${schemaFilter}
+         ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
+        { p_0: table, ...(schema ? { p_1: schema } : {}) },
+      );
+      return groupIndexRows(rows);
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+function groupIndexRows(rows: any[]): TableIndexInfo[] {
+  const grouped = new Map<string, TableIndexInfo>();
+  for (const row of rows) {
+    const name = String(row.index_name ?? '');
+    if (!name) continue;
+    let entry = grouped.get(name);
+    if (!entry) {
+      entry = {
+        name,
+        columns: [],
+        isUnique: Boolean(row.is_unique === true || Number(row.is_unique) === 1),
+        isPrimary: Boolean(row.is_primary_key === true || Number(row.is_primary_key) === 1),
+      };
+      grouped.set(name, entry);
+    }
+    if (row.column_name) entry.columns.push(String(row.column_name));
+  }
+  return Array.from(grouped.values());
 }
 
 function createAdapter(connectionString: string): DatabaseAdapter {
@@ -25,6 +131,7 @@ function createAdapter(connectionString: string): DatabaseAdapter {
   return {
     exec: (q, p) => run(adapter => adapter.exec(q, p)),
     describe: (table, schema) => run(adapter => describeColumns(adapter, table, schema)),
+    describeIndexes: (table, schema) => run(adapter => describeTableIndexes(adapter, table, schema)),
     version: () => run(async adapter => {
       const queries: Record<string, string> = {
         mssql: 'SELECT @@VERSION AS version, DB_NAME() AS dbName',
@@ -91,19 +198,21 @@ export const databaseTool: Tool = {
     'Database operations. Actions: execute (run SELECT query), describe (table structure), health (connection check).',
   inputSchema: databaseInputSchema,
   outputSchema: databaseOutputSchema,
-  async execute(input: z.infer<typeof databaseInputSchema>, _context) {
+  async execute(input: z.infer<typeof databaseInputSchema>, context) {
+    const connectionString = input.connectionString ?? context?.connectionString;
+
     switch (input.action) {
       case 'execute': {
         try { assertSelectQuery(input.sql || ''); }
         catch (error) {
           return { action: 'execute' as const, success: false, error: (error as Error).message };
         }
-        if (!input.connectionString) {
+        if (!connectionString) {
           const rows = mockQueryResult(input.sql || '');
           return { action: 'execute' as const, success: true, adapter: 'mock', rows, rowCount: rows.length, executionTimeMs: 0 };
         }
         try {
-          const adapter = createAdapter(input.connectionString);
+          const adapter = createAdapter(connectionString);
           const start = Date.now();
           const rows = await adapter.exec(input.sql || '', (input.params ?? {}) as Record<string, any>);
           const elapsed = Date.now() - start;
@@ -123,47 +232,91 @@ export const databaseTool: Tool = {
         const safeSchema = input.schema ?? 'dbo';
         const tableName = input.tableName || '';
 
-        // Try reading from schema definition first
-        const metadata = loadMetadata();
-        if (metadata && metadata.modelToTable) {
-          // Find model by table name (case-insensitive)
-          const modelEntry = Object.entries(metadata.modelToTable).find(
-            ([, tbl]) => tbl.toLowerCase() === tableName.toLowerCase()
-          );
-          if (modelEntry) {
-            const [modelName] = modelEntry;
-            const fields = metadata.modelFields[modelName] || {};
-            const columns = Object.entries(fields).map(([fieldName, fieldDef]: [string, any]) => {
-              const ts = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || '');
-              const sql = typeof fieldDef === 'string' ? '' : (fieldDef?.sql || '');
+        // Try reading from generated client metadata when no custom schemaPath overrides it.
+        if (!context?.schemaPath) {
+          const metadata = loadMetadata();
+          if (metadata && metadata.modelToTable) {
+            const modelEntry = Object.entries(metadata.modelToTable).find(
+              ([modelName, tbl]) =>
+                tbl.toLowerCase() === tableName.toLowerCase() ||
+                modelName.toLowerCase() === tableName.toLowerCase(),
+            );
+            if (modelEntry) {
+              const [modelName] = modelEntry;
+              const fields = metadata.modelFields[modelName] || {};
+              const columns = Object.entries(fields).map(([fieldName, fieldDef]: [string, any]) => {
+                const ts = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || '');
+                const sql = typeof fieldDef === 'string' ? '' : (fieldDef?.sql || '');
+                return {
+                  name: fieldName,
+                  type: sql || ts,
+                  isNullable: ts.endsWith('?'),
+                  isPrimaryKey: fieldName === 'id',
+                  maxLength: undefined as number | undefined,
+                  defaultValue: undefined as string | undefined,
+                };
+              });
               return {
-                name: fieldName,
-                type: sql || ts,
-                isNullable: ts.endsWith('?'),
-                isPrimaryKey: fieldName === 'id',
-                maxLength: undefined as number | undefined,
-                defaultValue: undefined as string | undefined,
+                action: 'describe' as const,
+                tableName,
+                schema: safeSchema,
+                source: 'schema' as const,
+                columns,
+                indexes: [{ name: 'PK_id', columns: ['id'], isUnique: true, isPrimary: true }],
               };
-            });
+            }
+          }
+        }
+
+        // Fall back to project .an5 schema files when present.
+        if (resolveSchemaDir(context?.schemaPath)) {
+          const models = await parseModels(context?.schemaPath).catch(() => []);
+          const matched = models.find(
+            (m) =>
+              m.name.toLowerCase() === tableName.toLowerCase() ||
+              (m.tableName || '').toLowerCase() === tableName.toLowerCase(),
+          );
+          if (matched) {
+            const scalarFields = matched.fields.filter((f) => !f.relation);
+            const columns = scalarFields.map((f) => ({
+              name: f.name,
+              type: f.sqlType || f.dbType || f.type,
+              isNullable: !f.isRequired,
+              isPrimaryKey: Boolean(f.isId),
+              maxLength: undefined as number | undefined,
+              defaultValue: undefined as string | undefined,
+            }));
+            const pkFields = scalarFields.filter((f) => f.isId).map((f) => f.name);
             return {
               action: 'describe' as const,
-              tableName,
-              schema: safeSchema,
+              tableName: matched.tableName || tableName,
+              schema: input.schema ?? matched.schema ?? 'dbo',
               source: 'schema' as const,
               columns,
-              indexes: [{ name: 'PK_id', columns: ['id'], isUnique: true, isPrimary: true }],
+              indexes: pkFields.length
+                ? [{ name: `PK_${matched.tableName || matched.name}`, columns: pkFields, isUnique: true, isPrimary: true }]
+                : [],
             };
           }
         }
 
-        // Fallback to database query
-        if (!input.connectionString) {
-          return { action: 'describe' as const, tableName, schema: safeSchema,
-            source: 'database' as const, columns: [], error: 'No connection string provided and no matching schema metadata found.' };
+        // Fallback to live database introspection
+        if (!connectionString) {
+          return {
+            action: 'describe' as const,
+            tableName,
+            schema: safeSchema,
+            source: 'database' as const,
+            columns: [],
+            error: 'No connection string provided and no matching schema metadata found.',
+          };
         }
         try {
-          const adapter = createAdapter(input.connectionString);
-          const columns = await adapter.describe!(tableName, input.schema);
+          const adapter = createAdapter(connectionString);
+          const [columns, indexes] = await Promise.all([
+            adapter.describe!(tableName, input.schema),
+            adapter.describeIndexes ? adapter.describeIndexes(tableName, input.schema) : Promise.resolve([]),
+          ]);
           return {
             action: 'describe' as const,
             tableName,
@@ -171,17 +324,25 @@ export const databaseTool: Tool = {
             source: 'database' as const,
             adapter: 'an5Adapters',
             columns,
+            ...(indexes.length > 0 ? { indexes } : {}),
           };
         } catch (err: any) {
-          return { action: 'describe' as const, tableName, schema: safeSchema, source: 'database' as const, columns: [], error: err.message || 'Failed to describe table' };
+          return {
+            action: 'describe' as const,
+            tableName,
+            schema: safeSchema,
+            source: 'database' as const,
+            columns: [],
+            error: err.message || 'Failed to describe table',
+          };
         }
       }
       case 'health': {
-        if (!input.connectionString) {
+        if (!connectionString) {
           return { action: 'health' as const, connected: false, error: 'No connection string provided.' };
         }
         try {
-          const adapter = createAdapter(input.connectionString);
+          const adapter = createAdapter(connectionString);
           const start = Date.now();
           const info = await adapter.version();
           const elapsed = Date.now() - start;

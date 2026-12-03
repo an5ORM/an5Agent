@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Multi-dialect SQL support (`mssql`/`tsql`, `postgres`/`postgresql`, `mysql`, `sqlite`) in `query` (`generate`, `explain`, `validate`), with automatic dialect inference from `ToolContext.connectionString` or SQL syntax.
+- Schema-grounded SQL generation in `query` (`generate`), resolving physical `@@map` table names, fields, and `@relation` foreign-key joins from the project `.an5` schema.
+- `.an5` schema fallback and live index introspection (`indexes`) for SQLite, MSSQL, PostgreSQL, and MySQL in `database` (`describe`).
+- Comprehensive test coverage in `test/query-tools.test.js`, wired into `npm test` alongside `test/unit.test.js`.
+
+### Fixed
+- `An5Agent.process()` now routes `java`, `kotlin`, and `swift` client generation requests to `generateClientCode` (all 8 supported languages) and forwards SQL dialect hints to `query`.
+- `query` (`validate` and `explain`) now scans SQL comments and quoted string literals properly, detects SQL injection tautologies, stacked multi-statement queries, and unbalanced delimiters, and avoids recommending `WITH (NOLOCK)` on PostgreSQL, MySQL, and SQLite.
+
 ## [0.3.1] - 2026-11-28
 
 ### Added

@@ -113,21 +113,38 @@ export class An5Agent {
       toolCalls.push({ tool: 'schema', input: { action: 'relations' }, output });
     }
 
+    const sqlBlock = userQuestion.match(/```sql\s*([\s\S]*?)```/);
+    const requestedDialect = detectQuestionSqlDialect(userQuestion);
+
     // Query tool
-    if (q.includes('query') || q.includes('sql') || q.includes('select') || q.includes('generate')) {
-      const output = await this.executeTool('query', { action: 'generate', description: userQuestion }, toolContext);
-      toolCalls.push({ tool: 'query', input: { action: 'generate', description: userQuestion }, output });
+    if (!sqlBlock && (q.includes('query') || q.includes('sql') || q.includes('select') || q.includes('generate')) && !isClientCodeRequest(userQuestion)) {
+      const input = {
+        action: 'generate' as const,
+        description: userQuestion,
+        ...(requestedDialect ? { dialect: requestedDialect } : {}),
+      };
+      const output = await this.executeTool('query', input, toolContext);
+      toolCalls.push({ tool: 'query', input, output });
     }
 
-    const sqlBlock = userQuestion.match(/```sql\s*([\s\S]*?)```/);
     if (sqlBlock) {
       if ((q.includes('explain') || q.includes('understand'))) {
-        const output = await this.executeTool('query', { action: 'explain', sql: sqlBlock[1] }, toolContext);
-        toolCalls.push({ tool: 'query', input: { action: 'explain', sql: sqlBlock[1] }, output });
+        const input = {
+          action: 'explain' as const,
+          sql: sqlBlock[1],
+          ...(requestedDialect ? { dialect: requestedDialect } : {}),
+        };
+        const output = await this.executeTool('query', input, toolContext);
+        toolCalls.push({ tool: 'query', input, output });
       }
       if (q.includes('validate') || q.includes('check') || q.includes('test')) {
-        const output = await this.executeTool('query', { action: 'validate', sql: sqlBlock[1] }, toolContext);
-        toolCalls.push({ tool: 'query', input: { action: 'validate', sql: sqlBlock[1] }, output });
+        const input = {
+          action: 'validate' as const,
+          sql: sqlBlock[1],
+          ...(requestedDialect ? { dialect: requestedDialect } : {}),
+        };
+        const output = await this.executeTool('query', input, toolContext);
+        toolCalls.push({ tool: 'query', input, output });
       }
     }
 
@@ -151,8 +168,8 @@ export class An5Agent {
     }
 
     // Code generation tools
-    if (q.includes('generate') && (q.includes('client') || q.includes('code') || q.includes('typescript') || q.includes('python') || q.includes('c#') || q.includes('rust') || q.includes('golang') || q.includes('go '))) {
-      const lang = q.includes('python') ? 'python' : q.includes('c#') || q.includes('dotnet') ? 'dotnet' : q.includes('rust') ? 'rust' : q.includes('golang') || q.includes('go ') ? 'golang' : 'typescript';
+    if (isClientCodeRequest(userQuestion)) {
+      const lang = detectClientLanguage(userQuestion) ?? 'typescript';
       const output = await this.executeTool('generateClientCode', { schemaPath: toolContext?.schemaPath || '.', language: lang }, toolContext);
       toolCalls.push({ tool: 'generateClientCode', input: { language: lang }, output });
     }
@@ -202,6 +219,34 @@ export class An5Agent {
 
 export function createAgent(tools?: Tool[]): An5Agent {
   return new An5Agent(tools);
+}
+
+function detectClientLanguage(question: string): string | null {
+  const q = question.toLowerCase();
+  if (/\bpython\b|\bpy\b/.test(q)) return 'python';
+  if (/c#|\bcsharp\b|\.net\b|\bdotnet\b/.test(q)) return 'dotnet';
+  if (/\brust\b/.test(q)) return 'rust';
+  if (/\bgolang\b|\bgo\b/.test(q)) return 'golang';
+  if (/\bkotlin\b/.test(q)) return 'kotlin';
+  if (/\bswift\b/.test(q)) return 'swift';
+  if (/\bjava\b/.test(q)) return 'java';
+  if (/\btypescript\b|\bts\b/.test(q)) return 'typescript';
+  return null;
+}
+
+function isClientCodeRequest(question: string): boolean {
+  const q = question.toLowerCase();
+  if (!q.includes('generate')) return false;
+  return q.includes('client') || q.includes('code') || detectClientLanguage(question) !== null;
+}
+
+function detectQuestionSqlDialect(question: string): 'mssql' | 'postgres' | 'mysql' | 'sqlite' | undefined {
+  const q = question.toLowerCase();
+  if (/\b(postgres|postgresql)\b/.test(q)) return 'postgres';
+  if (/\bmysql\b/.test(q)) return 'mysql';
+  if (/\bsqlite\b/.test(q)) return 'sqlite';
+  if (/\b(mssql|t-?sql|sql\s*server)\b/.test(q)) return 'mssql';
+  return undefined;
 }
 
 function extractModelName(question: string): string | null {

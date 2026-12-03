@@ -5,9 +5,9 @@ AI agent library for AN5 ORM. Provides 8 consolidated tools for schema explorati
 ## Features
 
 - **Schema tools** — List models, describe tables, explore relations
-- **Query tools** — Generate, explain, validate SQL queries
-- **Database tools** — Execute queries, health checks, table inspection
-- **Codegen tools** — Generate client code, analyze schema health
+- **Query tools** — Generate, explain, and validate SQL queries across MSSQL, PostgreSQL, MySQL, and SQLite (with automatic dialect detection from `connectionString` and schema-grounded tables/joins)
+- **Database tools** — Execute read-only queries, health checks, and table + index inspection with `.an5` schema fallback
+- **Codegen tools** — Generate client code across all 8 languages (`typescript`, `python`, `dotnet`, `golang`, `rust`, `java`, `kotlin`, `swift`), analyze schema health
 - **RAG pipeline** — Semantic search over schema and query samples
 
 ## Installation
@@ -43,7 +43,10 @@ const models = await agent.executeTool('schema', {
 
 const sql = await agent.executeTool('query', {
   action: 'generate',
-  description: 'Find top 10 customers by total spend',
+  description: 'Find latest 10 orders with users',
+  dialect: 'postgres',
+}, {
+  schemaPath: '../an5Schema',
 });
 ```
 

@@ -42,6 +42,37 @@ const schemaOutputSchema = z.discriminatedUnion('action', [
   }),
 ]);
 
+export interface ParsedSchemaField {
+  name: string;
+  type: string;
+  sqlType?: string;
+  isRequired: boolean;
+  isUnique?: boolean;
+  isId?: boolean;
+  hasDefault?: boolean;
+  dbType?: string;
+  relation?: string;
+  description?: string;
+}
+
+export interface ParsedSchemaRelation {
+  fromField: string;
+  toModel: string;
+  toField: string;
+  foreignKey?: string;
+  type: string;
+  description?: string;
+}
+
+export interface ParsedSchemaModel {
+  name: string;
+  tableName?: string;
+  schema?: string;
+  description?: string;
+  fields: ParsedSchemaField[];
+  relations?: ParsedSchemaRelation[];
+}
+
 export const schemaTool: Tool = {
   name: 'schema',
   description:
@@ -108,7 +139,8 @@ export const schemaTool: Tool = {
  */
 async function parseWithOrmGenerator(
   schemaPath?: string,
-): Promise<Array<{ name: string; schema?: string; fields: any[]; relations?: any[] }> | undefined> {
+  preferredProvider?: string,
+): Promise<ParsedSchemaModel[] | undefined> {
   const target = schemaPath || defaultSchemaPath();
   if (!target) return undefined;
 
@@ -126,19 +158,21 @@ async function parseWithOrmGenerator(
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const gen = require('@an5/orm/generator');
-    const provider = typeof gen.providerForProject === 'function'
+    const provider = preferredProvider || (typeof gen.providerForProject === 'function'
       ? gen.providerForProject(path.dirname(dir))
-      : undefined;
+      : undefined);
     const models = await new gen.SchemaParser(dir, provider).parse();
     return models.map((m: any) => ({
       name: m.name,
+      tableName: m.tableName || m.name,
       schema: m.schemaName,
       description: m.description,
       fields: m.fields.map((f: any) => ({
         name: f.name,
         type: f.type,
+        sqlType: f.sqlType,
         isRequired: !f.isOptional,
-        isUnique: false,
+        isUnique: Boolean(f.isUnique),
         isId: f.isId,
         hasDefault: f.hasDefault,
         description: f.description,
@@ -147,6 +181,7 @@ async function parseWithOrmGenerator(
         fromField: r.name,
         toModel: r.type,
         toField: r.localKey || 'id',
+        foreignKey: r.foreignKey,
         type: r.isArray ? 'one-to-many' : 'many-to-one',
         description: r.description,
       })),
@@ -156,57 +191,39 @@ async function parseWithOrmGenerator(
   }
 }
 
-async function parseModels(schemaPath?: string): Promise<Array<{
-  name: string;
-  schema?: string;
-  description?: string;
-  fields: Array<{
-    name: string;
-    type: string;
-    isRequired: boolean;
-    isUnique?: boolean;
-    isId?: boolean;
-    hasDefault?: boolean;
-    dbType?: string;
-    relation?: string;
-    description?: string;
-  }>;
-  relations?: Array<{
-    fromField: string;
-    toModel: string;
-    toField: string;
-    type: string;
-    description?: string;
-  }>;
-}>> {
+export async function parseModels(schemaPath?: string, preferredProvider?: string): Promise<ParsedSchemaModel[]> {
   // `@an5/orm` is the single source of truth for `.an5` syntax, so use its
   // parser whenever the project has it installed. Only a workspace without the
   // ORM falls back to the regex parsing below.
-  const generatorModels = await parseWithOrmGenerator(schemaPath);
+  const generatorModels = await parseWithOrmGenerator(schemaPath, preferredProvider);
   if (generatorModels && generatorModels.length > 0) return generatorModels;
 
-  const metadata = loadMetadata();
-  if (metadata) {
-    const { modelToTable, modelFields } = metadata;
-    return Object.entries(modelToTable).map(([modelName]) => {
-      const fields = modelFields[modelName] || {};
-      const fieldList = Object.entries(fields).map(([fieldName, fieldDef]: [string, any]) => {
-        const ts = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || '');
-        const sql = typeof fieldDef === 'string' ? '' : (fieldDef?.sql || '');
-        const description = typeof fieldDef === 'string' ? undefined : fieldDef?.description;
-        return {
-          name: fieldName,
-          type: ts,
-          sqlType: sql,
-          isRequired: !ts.endsWith('?'),
-          isId: fieldName === 'id',
-          hasDefault: fieldName === 'id' || fieldName === 'createdAt',
-          ...(description ? { description } : {}),
-        };
+  // When an explicit schemaPath is provided, parse it directly instead of
+  // shadowing it with unrelated workspace-level generated metadata.
+  if (!schemaPath) {
+    const metadata = loadMetadata();
+    if (metadata) {
+      const { modelToTable, modelFields } = metadata;
+      return Object.entries(modelToTable).map(([modelName, tableName]) => {
+        const fields = modelFields[modelName] || {};
+        const fieldList = Object.entries(fields).map(([fieldName, fieldDef]: [string, any]) => {
+          const ts = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || '');
+          const sql = typeof fieldDef === 'string' ? '' : (fieldDef?.sql || '');
+          const description = typeof fieldDef === 'string' ? undefined : fieldDef?.description;
+          return {
+            name: fieldName,
+            type: ts,
+            sqlType: sql,
+            isRequired: !ts.endsWith('?'),
+            isId: fieldName === 'id',
+            hasDefault: fieldName === 'id' || fieldName === 'createdAt',
+            ...(description ? { description } : {}),
+          };
+        });
+        const normalizedName = modelName.charAt(0).toUpperCase() + modelName.slice(1);
+        return { name: normalizedName, tableName, schema: 'dbo', fields: fieldList };
       });
-      const normalizedName = modelName.charAt(0).toUpperCase() + modelName.slice(1);
-      return { name: normalizedName, schema: 'dbo', fields: fieldList };
-    });
+    }
   }
 
   const target = schemaPath || defaultSchemaPath();
@@ -231,6 +248,24 @@ async function parseModels(schemaPath?: string): Promise<Array<{
   return sampleModels();
 }
 
+export function resolveSchemaDir(schemaPath?: string): string | undefined {
+  const path = require('path');
+  const fs = require('fs');
+  if (schemaPath) {
+    try {
+      const fullPath = path.resolve(schemaPath);
+      const stat = fs.statSync(fullPath);
+      if (stat.isDirectory()) {
+        return fs.readdirSync(fullPath).some((f: string) => f.endsWith('.an5')) ? fullPath : undefined;
+      }
+      return fullPath.endsWith('.an5') ? fullPath : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return defaultSchemaPath();
+}
+
 function defaultSchemaPath(): string | undefined {
   const path = require('path');
   const candidates = [
@@ -250,21 +285,16 @@ function defaultSchemaPath(): string | undefined {
   return undefined;
 }
 
-function parseAn5Content(content: string): Array<{
-  name: string;
-  schema?: string;
-  fields: any[];
-  relations?: any[];
-}> {
-  const models: Array<{ name: string; schema?: string; fields: any[]; relations?: any[] }> = [];
+function parseAn5Content(content: string): ParsedSchemaModel[] {
+  const models: ParsedSchemaModel[] = [];
   const modelRegex = /model\s+(\w+)\s*\{([^}]*)\}/g;
   let match;
   while ((match = modelRegex.exec(content)) !== null) {
     const name = match[1] ?? '';
     const body = match[2];
     if (body === undefined) continue;
-    const fields: any[] = [];
-    const relations: any[] = [];
+    const fields: ParsedSchemaField[] = [];
+    const relations: ParsedSchemaRelation[] = [];
     const lines = body.split('\n').map((l) => l.trim()).filter(Boolean);
     for (const line of lines) {
       if (line.startsWith('//') || line.startsWith('@@')) continue;
@@ -278,13 +308,17 @@ function parseAn5Content(content: string): Array<{
       const hasDefault = attrs.includes('@default');
       const dbMatch = attrs.match(/@db\.(\w+)/);
       const dbType = dbMatch ? dbMatch[1] : undefined;
-      const relMatch = line.match(/(\w+)\s+(\w+)\s+@relation\(/);
+      const relMatch = line.match(/(\w+)\s+(\w+)\s+@relation\(([^)]*)\)/);
       const lineDescription = line.match(/@description\("(.+)"\)/)?.[1];
       if (relMatch) {
+        const relArgs = relMatch[3] ?? '';
+        const fk = relArgs.match(/fields:\s*\[([^\]]+)\]/)?.[1]?.split(',')[0]?.trim();
+        const ref = relArgs.match(/references:\s*\[([^\]]+)\]/)?.[1]?.split(',')[0]?.trim();
         relations.push({
-          fromField: relMatch[1],
-          toModel: relMatch[2],
-          toField: 'id',
+          fromField: relMatch[1] ?? fieldName,
+          toModel: relMatch[2] ?? '',
+          toField: ref || 'id',
+          ...(fk ? { foreignKey: fk } : {}),
           type: 'many-to-one',
           ...(lineDescription ? { description: lineDescription } : {}),
         });
@@ -296,14 +330,18 @@ function parseAn5Content(content: string): Array<{
         isUnique,
         isId,
         hasDefault,
-        dbType,
-        relation: relMatch ? relMatch[2] : undefined,
+        ...(dbType ? { dbType } : {}),
+        ...(relMatch?.[2] ? { relation: relMatch[2] } : {}),
         ...(lineDescription ? { description: lineDescription } : {}),
       });
     }
+    const tableName = body.match(/@@map\("([^"]+)"\)/)?.[1];
+    const schemaName = body.match(/@@schema\("([^"]+)"\)/)?.[1];
     const modelDescription = body.match(/@@description\("(.+)"\)/)?.[1];
     models.push({
       name,
+      ...(tableName ? { tableName } : {}),
+      ...(schemaName ? { schema: schemaName } : {}),
       fields,
       relations,
       ...(modelDescription ? { description: modelDescription } : {}),
