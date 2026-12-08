@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-08
+
 ### Added
 - Multi-dialect SQL support (`mssql`/`tsql`, `postgres`/`postgresql`, `mysql`, `sqlite`) in `query` (`generate`, `explain`, `validate`), with automatic dialect inference from `ToolContext.connectionString` or SQL syntax.
 - Schema-grounded SQL generation in `query` (`generate`), resolving physical `@@map` table names, fields, and `@relation` foreign-key joins from the project `.an5` schema.
