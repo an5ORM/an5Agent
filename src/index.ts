@@ -9,6 +9,7 @@ import {
   retrieveTool,
   taskTool,
 } from './tools';
+import { defaultSchemaPath } from './tools/schema-tools';
 
 export type { Tool, ToolContext } from './tools';
 export {
@@ -170,7 +171,7 @@ export class An5Agent {
     // Code generation tools
     if (isClientCodeRequest(userQuestion)) {
       const lang = detectClientLanguage(userQuestion) ?? 'typescript';
-      const output = await this.executeTool('generateClientCode', { schemaPath: toolContext?.schemaPath || '.', language: lang }, toolContext);
+      const output = await this.executeTool('generateClientCode', { schemaPath: toolContext?.schemaPath || defaultSchemaPath() || '.', language: lang }, toolContext);
       toolCalls.push({ tool: 'generateClientCode', input: { language: lang }, output });
     }
 
@@ -323,7 +324,9 @@ function formatToolOutput(toolName: string, output: any): string {
       if (output.action === 'relations') {
         const rels = output.relations ?? [];
         if (rels.length === 0) return 'No relations defined.';
-        return rels.map((r: any) => `  - \`${r.fromModel}.${r.fromField}\` → \`${r.toModel}.${r.toField}\` (${r.type})`).join('\n');
+        return rels
+          .map((r: any) => `  - \`${r.fromModel}.${r.fromField}\` → \`${r.toModel}.${r.toField}\` (${r.type})${r.description ? ` — ${r.description}` : ''}`)
+          .join('\n');
       }
       break;
     }

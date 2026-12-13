@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { Tool } from './tool-types';
 import { SchemaIssueSchema } from './tool-types';
 import { loadMetadata } from './metadata';
+import { parseModels, resolveSchemaDir, type ParsedSchemaModel } from './schema-tools';
 
 /** The parsed schema model type, as produced by the ORM's SchemaParser. */
 type GeneratorModels = Awaited<ReturnType<import('@an5/orm/generator').SchemaParser['parse']>>;
@@ -219,16 +220,18 @@ export const analyzeSchema: Tool = {
   inputSchema: analyzeSchemaInputSchema,
   outputSchema: analyzeSchemaOutputSchema,
   async execute(input: { schemaPath?: string }, context) {
-    const models = parseModelsForAnalysis(context?.schemaPath || input.schemaPath);
+    const requestedSchemaPath = context?.schemaPath || input.schemaPath;
+    const models = await parseModelsForAnalysis(requestedSchemaPath);
+    const tableModels = models.filter((model) => !model.isView);
     const issues: Array<z.infer<typeof SchemaIssueSchema>> = [];
     let missingPkCount = 0, missingIndexCount = 0, totalFields = 0, totalRelations = 0;
 
-    for (const model of models) {
+    for (const model of tableModels) {
       totalFields += model.fields.length;
       totalRelations += model.relations?.length ?? 0;
 
       // Rule 1: Check Primary Key (@id)
-      if (!model.fields.some((f: any) => f.isId)) {
+      if (!model.fields.some((f) => f.isId)) {
         missingPkCount++;
         issues.push({
           severity: 'error' as const,
@@ -253,7 +256,7 @@ export const analyzeSchema: Tool = {
       }
 
       // Rule 3: Check Audit Timestamps
-      const hasCreatedAt = model.fields.some((f: any) => f.name === 'createdAt' || f.name === 'created_at');
+      const hasCreatedAt = model.fields.some((f) => f.name === 'createdAt' || f.name === 'created_at');
       if (!hasCreatedAt) {
         issues.push({
           severity: 'info' as const,
@@ -265,10 +268,21 @@ export const analyzeSchema: Tool = {
         });
       }
 
+      const relationFks = new Set(
+        (model.relations ?? [])
+          .map((rel) => rel.foreignKey)
+          .filter((fk): fk is string => Boolean(fk)),
+      );
+
       for (const field of model.fields) {
-        // Rule 4: Foreign Key Indexing (*Id fields or relation references)
-        const isFkCandidate = (field.name.endsWith('Id') && field.name !== 'id') || field.isFk;
-        if (isFkCandidate && !field.isIndexed && !model.indexes?.includes(field.name)) {
+        // Rule 4: Foreign Key Indexing (*Id fields or @relation(fields: [fk]) references)
+        const isFkCandidate =
+          !field.relation &&
+          ((field.name.endsWith('Id') && field.name !== 'id') || relationFks.has(field.name) || field.isFk);
+        const isIndexed = Boolean(
+          field.isId || field.isUnique || field.isIndexed || model.indexes?.includes(field.name),
+        );
+        if (isFkCandidate && !isIndexed) {
           missingIndexCount++;
           issues.push({
             severity: 'warning' as const,
@@ -297,7 +311,7 @@ export const analyzeSchema: Tool = {
       }
     }
 
-    if (models.length === 0) {
+    if (tableModels.length === 0) {
       issues.push({
         severity: 'warning' as const,
         model: 'N/A',
@@ -310,7 +324,7 @@ export const analyzeSchema: Tool = {
     return {
       issues,
       summary: {
-        totalModels: models.length,
+        totalModels: tableModels.length,
         totalFields,
         totalRelations,
         missingPrimaryKeys: missingPkCount,
@@ -320,40 +334,67 @@ export const analyzeSchema: Tool = {
   },
 };
 
-function defaultSchemaPath(): string | undefined {
-  const path = require('path');
-  const candidates = [
-    path.join(__dirname, '..', '..', '..', 'an5Schema'),
-    path.join(process.cwd(), 'an5Schema'),
-    path.join(process.cwd(), 'schema'),
-  ];
-  try {
-    const fs = require('fs');
-    for (const dir of candidates) {
-      if (fs.existsSync(dir)) {
-        const files = fs.readdirSync(dir).filter((f: string) => f.endsWith('.an5'));
-        if (files.length > 0) return dir;
-      }
-    }
-  } catch {}
-  return undefined;
+interface AnalysisModelField {
+  name: string;
+  type: string;
+  isRequired: boolean;
+  isId?: boolean;
+  isUnique?: boolean;
+  isIndexed?: boolean;
+  isFk?: boolean;
+  relation?: string;
 }
 
-function parseModelsForAnalysis(schemaPath?: string): Array<{
+interface AnalysisModel {
   name: string;
+  isView?: boolean;
   indexes?: string[];
-  fields: Array<{
-    name: string;
-    type: string;
-    isRequired: boolean;
-    isId?: boolean;
-    isUnique?: boolean;
-    isIndexed?: boolean;
-    isFk?: boolean;
-  }>;
-  relations?: Array<{ fromField: string; toModel: string }>;
-}> {
-  // Try loading from an5Client metadata first
+  fields: AnalysisModelField[];
+  relations?: Array<{ fromField: string; toModel: string; foreignKey?: string }>;
+}
+
+function fromParsedSchemaModel(model: ParsedSchemaModel): AnalysisModel {
+  return {
+    name: model.name,
+    isView: Boolean(model.isView),
+    ...(model.indexes ? { indexes: model.indexes } : {}),
+    fields: model.fields.map((field) => ({
+      name: field.name,
+      type: field.type.replace(/\?$/, ''),
+      isRequired: field.isRequired,
+      isId: Boolean(field.isId),
+      isUnique: Boolean(field.isUnique),
+      isIndexed: Boolean(field.isIndexed),
+      isFk: Boolean(field.relation),
+      ...(field.relation ? { relation: field.relation } : {}),
+    })),
+    relations: (model.relations ?? []).map((rel) => ({
+      fromField: rel.fromField,
+      toModel: rel.toModel,
+      ...(rel.foreignKey ? { foreignKey: rel.foreignKey } : {}),
+    })),
+  };
+}
+
+async function parseModelsForAnalysis(schemaPath?: string): Promise<AnalysisModel[]> {
+  if (schemaPath) {
+    const resolved = resolveSchemaDir(schemaPath);
+    if (!resolved) {
+      return [];
+    }
+    const parsed = await parseModels(schemaPath);
+    return parsed.map(fromParsedSchemaModel);
+  }
+
+  const defaultDir = resolveSchemaDir();
+  if (defaultDir) {
+    const parsed = await parseModels(defaultDir);
+    if (parsed.length > 0) {
+      return parsed.map(fromParsedSchemaModel);
+    }
+  }
+
+  // Fallback to generated workspace metadata only when no .an5 schema files exist.
   const metadata = loadMetadata();
   if (metadata) {
     const { modelToTable, modelFields, relationMap } = metadata;
@@ -368,65 +409,26 @@ function parseModelsForAnalysis(schemaPath?: string): Array<{
           isRequired: !ts.endsWith('?'),
           isId: fieldName === 'id',
           isUnique: fieldName === 'email' || fieldName === 'username',
-          isIndexed: fieldName === 'id',
+          isIndexed: fieldName === 'id' || fieldName === 'email' || fieldName === 'username',
           isFk: fieldName.endsWith('Id') && fieldName !== 'id',
         };
       });
-      const rels = Object.entries(relationMap)
-        .filter(([k]) => k.startsWith(modelName + '.'))
-        .map(([k, v]: [string, any]) => ({ fromField: k.split('.')[1] || k, toModel: String(v.targetModel || v) }));
+      const nestedRels = relationMap[modelName];
+      const rels = nestedRels && typeof nestedRels === 'object'
+        ? Object.entries(nestedRels).map(([relName, relDef]: [string, any]) => ({
+            fromField: relName,
+            toModel: String(relDef?.modelName || relDef?.targetModel || ''),
+            ...(relDef?.foreignKey ? { foreignKey: String(relDef.foreignKey) } : {}),
+          }))
+        : [];
       const normalizedName = modelName.charAt(0).toUpperCase() + modelName.slice(1);
       return { name: normalizedName, fields: fieldList, relations: rels };
     });
     if (modelsResult.length > 0) return modelsResult;
   }
-  const target = schemaPath || defaultSchemaPath();
-  if (target) {
-    try {
-      const fs = require('fs'); const path = require('path');
-      const fullPath = path.resolve(target);
-      const stat = fs.statSync(fullPath);
-      const files = stat.isDirectory() ? fs.readdirSync(fullPath).filter((f: string) => f.endsWith('.an5')) : [path.basename(fullPath)];
-      const models: any[] = [];
-      for (const file of files) {
-        const dir = stat.isDirectory() ? fullPath : path.dirname(fullPath);
-        const content = fs.readFileSync(path.join(dir, file), 'utf-8');
-        const modelRegex = /model\s+(\w+)\s*\{([^}]*)\}/g; let match;
-        while ((match = modelRegex.exec(content)) !== null) {
-          const body = match[2];
-          if (body === undefined) continue;
-          const modelIndexes: string[] = [];
-          const idxMatch = body.match(/@@index\(\[([^\]]+)\]\)/);
-          if (idxMatch?.[1]) {
-            modelIndexes.push(...idxMatch[1].split(',').map((s) => s.trim().replace(/^"|"$/g, '')));
-          }
-          const fields = body.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('//') && !l.startsWith('@@')).map((l) => {
-            const parts = l.split(/\s+/);
-            const partName = parts[0] ?? '';
-            const rawType = parts[1];
-            const attrs = l.substring(l.indexOf(rawType ?? '') + (rawType?.length ?? 0)).trim();
-            const isId = attrs.includes('@id');
-            const isUnique = attrs.includes('@unique');
-            const isIndexed = attrs.includes('@index') || modelIndexes.includes(partName);
-            const isFk = (partName.endsWith('Id') && partName !== 'id') || attrs.includes('@relation');
-            return {
-              name: partName,
-              type: (rawType ?? 'String').replace('?', ''),
-              isRequired: !(rawType ?? '').includes('?'),
-              isId,
-              isUnique,
-              isIndexed,
-              isFk,
-            };
-          });
-          models.push({ name: match[1] ?? '', indexes: modelIndexes, fields, relations: [] });
-        }
-      }
-      if (models.length > 0) return models;
-    } catch {}
-  }
+
   return [
     { name: 'User', fields: [{ name: 'id', type: 'String', isRequired: true, isId: true }, { name: 'email', type: 'String', isRequired: true, isUnique: true }, { name: 'name', type: 'String', isRequired: false }, { name: 'createdAt', type: 'DateTime', isRequired: true }], relations: [{ fromField: 'id', toModel: 'Order' }] },
-    { name: 'Order', fields: [{ name: 'id', type: 'String', isRequired: true, isId: true }, { name: 'userId', type: 'String', isRequired: true, isFk: true }, { name: 'total', type: 'Int', isRequired: true }, { name: 'createdAt', type: 'DateTime', isRequired: true }], relations: [{ fromField: 'userId', toModel: 'User' }] },
+    { name: 'Order', fields: [{ name: 'id', type: 'String', isRequired: true, isId: true }, { name: 'userId', type: 'String', isRequired: true, isFk: true }, { name: 'total', type: 'Int', isRequired: true }, { name: 'createdAt', type: 'DateTime', isRequired: true }], relations: [{ fromField: 'userId', toModel: 'User', foreignKey: 'userId' }] },
   ];
 }

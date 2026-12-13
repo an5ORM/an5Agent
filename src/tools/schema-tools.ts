@@ -48,6 +48,7 @@ export interface ParsedSchemaField {
   sqlType?: string;
   isRequired: boolean;
   isUnique?: boolean;
+  isIndexed?: boolean;
   isId?: boolean;
   hasDefault?: boolean;
   dbType?: string;
@@ -69,6 +70,8 @@ export interface ParsedSchemaModel {
   tableName?: string;
   schema?: string;
   description?: string;
+  isView?: boolean;
+  indexes?: string[];
   fields: ParsedSchemaField[];
   relations?: ParsedSchemaRelation[];
 }
@@ -116,6 +119,7 @@ export const schemaTool: Tool = {
             toModel: r.toModel,
             toField: r.toField,
             type: r.type as 'one-to-many' | 'many-to-one' | 'one-to-one' | 'many-to-many',
+            ...(r.description ? { description: r.description } : {}),
           }))
         );
         const relations = input.modelName
@@ -137,6 +141,94 @@ export const schemaTool: Tool = {
  * Returns undefined when the package is not installed, so the caller can fall
  * back to the local parsers instead of failing.
  */
+interface ModelModifiers {
+  isView: boolean;
+  uniqueFields: Set<string>;
+  indexedFields: Set<string>;
+}
+
+function parseDirectiveFieldList(rawList: string): string[] {
+  return rawList
+    .split(',')
+    .map((part) => part.trim().replace(/^["']|["']$/g, ''))
+    .filter(Boolean);
+}
+
+function extractModelModifiersFromContent(content: string): Map<string, ModelModifiers> {
+  const result = new Map<string, ModelModifiers>();
+  const blockRegex = /\b(model|view)\s+(\w+)\s*\{([^}]*)\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = blockRegex.exec(content)) !== null) {
+    const kind = match[1];
+    const name = match[2];
+    const body = match[3] ?? '';
+    if (!name) continue;
+
+    const uniqueFields = new Set<string>();
+    const indexedFields = new Set<string>();
+
+    const indexRe = /@@index\s*\(\s*\[([^\]]+)\]/g;
+    let idxMatch: RegExpExecArray | null;
+    while ((idxMatch = indexRe.exec(body)) !== null) {
+      for (const col of parseDirectiveFieldList(idxMatch[1] ?? '')) {
+        indexedFields.add(col);
+      }
+    }
+
+    const uniqueRe = /@@unique\s*\(\s*\[([^\]]+)\]/g;
+    let uqMatch: RegExpExecArray | null;
+    while ((uqMatch = uniqueRe.exec(body)) !== null) {
+      const cols = parseDirectiveFieldList(uqMatch[1] ?? '');
+      for (const col of cols) {
+        indexedFields.add(col);
+      }
+      if (cols.length === 1 && cols[0]) {
+        uniqueFields.add(cols[0]);
+      }
+    }
+
+    for (const rawLine of body.split('\n')) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('//') || line.startsWith('@@')) continue;
+      const parts = line.split(/\s+/);
+      const fieldName = parts[0];
+      if (!fieldName) continue;
+      if (line.includes('@id') || line.includes('@index')) {
+        indexedFields.add(fieldName);
+      }
+      if (line.includes('@unique')) {
+        uniqueFields.add(fieldName);
+        indexedFields.add(fieldName);
+      }
+    }
+
+    result.set(name, {
+      isView: kind === 'view',
+      uniqueFields,
+      indexedFields,
+    });
+  }
+  return result;
+}
+
+function readModelModifiersForDir(schemaDir: string): Map<string, ModelModifiers> {
+  const fs = require('fs');
+  const path = require('path');
+  const merged = new Map<string, ModelModifiers>();
+  try {
+    const files = fs.readdirSync(schemaDir).filter((f: string) => f.endsWith('.an5')).sort();
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(schemaDir, file), 'utf8');
+      for (const [name, mods] of extractModelModifiersFromContent(content)) {
+        merged.set(name, mods);
+      }
+    }
+  } catch {
+    // Ignore errors when reading optional index/unique modifiers.
+  }
+  return merged;
+}
+
 async function parseWithOrmGenerator(
   schemaPath?: string,
   preferredProvider?: string,
@@ -162,30 +254,38 @@ async function parseWithOrmGenerator(
       ? gen.providerForProject(path.dirname(dir))
       : undefined);
     const models = await new gen.SchemaParser(dir, provider).parse();
-    return models.map((m: any) => ({
-      name: m.name,
-      tableName: m.tableName || m.name,
-      schema: m.schemaName,
-      description: m.description,
-      fields: m.fields.map((f: any) => ({
-        name: f.name,
-        type: f.type,
-        sqlType: f.sqlType,
-        isRequired: !f.isOptional,
-        isUnique: Boolean(f.isUnique),
-        isId: f.isId,
-        hasDefault: f.hasDefault,
-        description: f.description,
-      })),
-      relations: m.relations.map((r: any) => ({
-        fromField: r.name,
-        toModel: r.type,
-        toField: r.localKey || 'id',
-        foreignKey: r.foreignKey,
-        type: r.isArray ? 'one-to-many' : 'many-to-one',
-        description: r.description,
-      })),
-    }));
+    const modifierMap = readModelModifiersForDir(dir);
+    return models.map((m: any) => {
+      const mods = modifierMap.get(m.name);
+      const indexedList = mods ? Array.from(mods.indexedFields) : [];
+      return {
+        name: m.name,
+        tableName: m.tableName || m.name,
+        schema: m.schemaName,
+        description: m.description,
+        isView: Boolean(m.isView || mods?.isView),
+        ...(indexedList.length > 0 ? { indexes: indexedList } : {}),
+        fields: m.fields.map((f: any) => ({
+          name: f.name,
+          type: f.type,
+          sqlType: f.sqlType,
+          isRequired: !f.isOptional,
+          isUnique: Boolean(f.isUnique || mods?.uniqueFields.has(f.name)),
+          isIndexed: Boolean(f.isId || f.isUnique || mods?.indexedFields.has(f.name)),
+          isId: f.isId,
+          hasDefault: f.hasDefault,
+          description: f.description,
+        })),
+        relations: m.relations.map((r: any) => ({
+          fromField: r.name,
+          toModel: r.type,
+          toField: r.localKey || 'id',
+          foreignKey: r.foreignKey,
+          type: r.isArray ? 'one-to-many' : 'many-to-one',
+          description: r.description,
+        })),
+      };
+    });
   } catch {
     return undefined;
   }
@@ -266,7 +366,7 @@ export function resolveSchemaDir(schemaPath?: string): string | undefined {
   return defaultSchemaPath();
 }
 
-function defaultSchemaPath(): string | undefined {
+export function defaultSchemaPath(): string | undefined {
   const path = require('path');
   const candidates = [
     path.join(__dirname, '..', '..', '..', 'an5Schema'),
@@ -287,12 +387,15 @@ function defaultSchemaPath(): string | undefined {
 
 function parseAn5Content(content: string): ParsedSchemaModel[] {
   const models: ParsedSchemaModel[] = [];
-  const modelRegex = /model\s+(\w+)\s*\{([^}]*)\}/g;
-  let match;
-  while ((match = modelRegex.exec(content)) !== null) {
-    const name = match[1] ?? '';
-    const body = match[2];
+  const modifierMap = extractModelModifiersFromContent(content);
+  const blockRegex = /\b(model|view)\s+(\w+)\s*\{([^}]*)\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = blockRegex.exec(content)) !== null) {
+    const kind = match[1];
+    const name = match[2] ?? '';
+    const body = match[3];
     if (body === undefined) continue;
+    const mods = modifierMap.get(name);
     const fields: ParsedSchemaField[] = [];
     const relations: ParsedSchemaRelation[] = [];
     const lines = body.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -304,7 +407,8 @@ function parseAn5Content(content: string): ParsedSchemaModel[] {
       const fieldType = parts[1] ?? '';
       const attrs = line.substring(line.indexOf(fieldType) + fieldType.length).trim();
       const isId = attrs.includes('@id');
-      const isUnique = attrs.includes('@unique');
+      const isUnique = attrs.includes('@unique') || Boolean(mods?.uniqueFields.has(fieldName));
+      const isIndexed = isId || isUnique || attrs.includes('@index') || Boolean(mods?.indexedFields.has(fieldName));
       const hasDefault = attrs.includes('@default');
       const dbMatch = attrs.match(/@db\.(\w+)/);
       const dbType = dbMatch ? dbMatch[1] : undefined;
@@ -328,6 +432,7 @@ function parseAn5Content(content: string): ParsedSchemaModel[] {
         type: fieldType,
         isRequired: !fieldType.endsWith('?'),
         isUnique,
+        isIndexed,
         isId,
         hasDefault,
         ...(dbType ? { dbType } : {}),
@@ -338,10 +443,13 @@ function parseAn5Content(content: string): ParsedSchemaModel[] {
     const tableName = body.match(/@@map\("([^"]+)"\)/)?.[1];
     const schemaName = body.match(/@@schema\("([^"]+)"\)/)?.[1];
     const modelDescription = body.match(/@@description\("(.+)"\)/)?.[1];
+    const indexes = mods ? Array.from(mods.indexedFields) : [];
     models.push({
       name,
       ...(tableName ? { tableName } : {}),
       ...(schemaName ? { schema: schemaName } : {}),
+      isView: kind === 'view',
+      ...(indexes.length > 0 ? { indexes } : {}),
       fields,
       relations,
       ...(modelDescription ? { description: modelDescription } : {}),

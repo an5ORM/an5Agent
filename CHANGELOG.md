@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Shared `@an5/orm` `SchemaParser` parity in `analyzeSchema` and `schemaTool`** — `analyzeSchema` (`src/tools/codegen-tools.ts`) now parses explicit `schemaPath` directories through `parseModels()` / `@an5/orm/generator`'s `SchemaParser` instead of letting unrelated generated workspace metadata shadow `schemaPath`, skips `view` blocks from table-level `@id`/audit/index checks, collects all `@@index`, `@@unique`, `@unique`, and `@index` modifiers in `src/tools/schema-tools.ts` (`extractModelModifiersFromContent`) so composite and multiple indexes do not produce false FK warnings, detects foreign keys declared via `@relation(fields: [...])` even without an `*Id` suffix, and fixes nested `relationMap` reading when falling back to workspace metadata.
+- **`schema` relation descriptions and default schema fallback (`src/tools/schema-tools.ts`, `src/index.ts`)** — `schema({ action: 'relations' })` and `An5Agent` relation output now preserve `@description` metadata, and `An5Agent.process()` resolves `defaultSchemaPath()` automatically when routing `generateClientCode` without an explicit `toolContext.schemaPath`.
+
+### Added
+- Added `test/schema-analyze.test.js` (wired into `npm test`) verifying `analyzeSchema` index/unique/view/`@relation` handling, explicit empty schema reporting, and relation `@description` preservation.
+
 ## [0.3.2] - 2026-12-08
 
 ### Added
