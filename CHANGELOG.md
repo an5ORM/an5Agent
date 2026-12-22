@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- **README tool table parity (`README.md`)** — added `generateCode` to the Available Tools table and architecture tree so all 8 consolidated default tools match the codebase.
 - **Schema-qualified and quoted table introspection (`src/tools/describe-table.ts`, `src/tools/database-tools.ts`)** — added `parseTableReference()` to split `schema.table`, `[schema].[table]`, `"schema"."table"`, and `` `schema`.`table` `` inputs cleanly across `describeColumns()`, `describeTableIndexes()`, and `databaseTool` (`action: 'describe'`) so non-default schemas (e.g. `@@schema("sales")`) match both `.an5` schema/metadata definitions and live `INFORMATION_SCHEMA`/`sys.indexes`/`pg_class` lookups accurately; verified in `test/database-runtime.test.js`.
 - **Connection-string & SQL dialect detection parity (`src/tools/query-tools.ts`, `src/index.ts`)** — added `mysql2://` and `mariadb://` scheme support plus `mysql2`/`mariadb` dialect aliases across `detectDialectFromConnectionString()`, `resolveSqlDialect()`, `queryTool`, and `detectQuestionSqlDialect()`, and classified ADO MySQL (`Server=...;Port=3306;...`) and ADO PostgreSQL (`Host=...;Port=5432|DbName=...`) strings before falling back to MSSQL `Server=` detection so queries avoid emitting T-SQL brackets/`WITH (NOLOCK)` for MySQL or PostgreSQL databases; verified in `test/query-tools.test.js`.
 

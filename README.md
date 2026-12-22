@@ -58,6 +58,7 @@ const sql = await agent.executeTool('query', {
 | `query` | `generate`, `explain`, `validate` | Work with SQL from natural language or existing queries |
 | `database` | `execute`, `describe`, `health` | Run safe database operations and inspect tables |
 | `generateClientCode` | n/a | Generate TypeScript/Python/.NET/Go/Rust/Java/Kotlin/Swift code via the `@an5/orm` generator |
+| `generateCode` | n/a | Prepare or generate request-specific application code from `.an5` schemas across 8 languages |
 | `analyzeSchema` | n/a | Find schema design issues |
 | `retrieve` | `schema`, `queries` | RAG semantic search over schema and query samples |
 | `task` | `create`, `list`, `update`, `delete` | Manage task workflows |
@@ -112,7 +113,7 @@ An5Agent.process()
     ├─► schema (list, describe, relations)
     ├─► query (generate, explain, validate)
     ├─► database (execute, describe, health)
-    ├─► Codegen Tools (generateClientCode, analyzeSchema)
+    ├─► Codegen Tools (generateClientCode, generateCode, analyzeSchema)
     ├─► retrieve (schema, queries)
     └─► task (create, list, update, delete)
            │
