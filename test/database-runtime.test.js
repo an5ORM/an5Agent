@@ -4,6 +4,58 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { databaseTool } = require('../dist/tools/database-tools');
+const { describeColumns, parseTableReference } = require('../dist/tools/describe-table');
+
+test('parseTableReference and describeColumns split schema-qualified and quoted table names', async () => {
+  assert.deepEqual(parseTableReference('users'), { table: 'users' });
+  assert.deepEqual(parseTableReference('sales.orders'), { table: 'orders', schema: 'sales' });
+  assert.deepEqual(parseTableReference('[sales].[orders]'), { table: 'orders', schema: 'sales' });
+  assert.deepEqual(parseTableReference('"analytics"."events"', 'override'), { table: 'events', schema: 'override' });
+
+  const captured = [];
+  const makeStub = (dialect) => ({
+    dialect,
+    async exec(sql, params) {
+      captured.push({ dialect, sql, params });
+      return [{ name: 'id', type: 'int', nullable: 'NO', primary_key: 1 }];
+    },
+  });
+
+  await describeColumns(makeStub('mssql'), '[sales].[orders]');
+  assert.deepEqual(captured.at(-1).params, { p_0: 'orders', p_1: 'sales' });
+  assert.match(captured.at(-1).sql, /c\.TABLE_SCHEMA = @p_1/);
+
+  await describeColumns(makeStub('postgres'), '"analytics"."events"');
+  assert.deepEqual(captured.at(-1).params, { p_0: 'events', p_1: 'analytics' });
+
+  await describeColumns(makeStub('mysql'), 'orders');
+  assert.deepEqual(captured.at(-1).params, { p_0: 'orders' });
+  assert.match(captured.at(-1).sql, /c\.TABLE_SCHEMA = DATABASE\(\)/);
+
+  await describeColumns(makeStub('mysql'), '`reporting`.`metrics`');
+  assert.deepEqual(captured.at(-1).params, { p_0: 'metrics', p_1: 'reporting' });
+  assert.match(captured.at(-1).sql, /c\.TABLE_SCHEMA = @p_1/);
+});
+
+test('database(describe) resolves schema-qualified @@schema models from .an5 files', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'an5-agent-schema-qual-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'sales.an5'),
+      'model SalesOrder {\n  id INT @id\n  total DECIMAL(10, 2)\n  @@schema("sales")\n  @@map("orders")\n}\n',
+    );
+    const described = await databaseTool.execute(
+      { action: 'describe', tableName: '[sales].[orders]' },
+      { schemaPath: dir },
+    );
+    assert.equal(described.source, 'schema');
+    assert.equal(described.schema, 'sales');
+    assert.equal(described.tableName, 'orders');
+    assert.ok(described.columns.some((c) => c.name === 'total'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('database rejects writes before connecting and reports correct mock row count', async () => {
   for (const sql of ['SELECT 1; DELETE FROM users', 'SELECT * INTO copy FROM users']) {

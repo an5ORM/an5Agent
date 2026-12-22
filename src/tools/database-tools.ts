@@ -1,4 +1,4 @@
-import { describeColumns } from './describe-table';
+import { describeColumns, parseTableReference } from './describe-table';
 import { assertSelectQuery } from './select-query';
 import { z } from 'zod';
 import type { Tool } from './tool-types';
@@ -19,7 +19,8 @@ export interface DatabaseAdapter {
   version(): Promise<{ version: string; dbName: string }>;
 }
 
-async function describeTableIndexes(adapter: any, table: string, schema?: string): Promise<TableIndexInfo[]> {
+async function describeTableIndexes(adapter: any, rawTable: string, explicitSchema?: string): Promise<TableIndexInfo[]> {
+  const { table, schema } = parseTableReference(rawTable, explicitSchema);
   try {
     if (adapter.dialect === 'sqlite') {
       const idxRows = await adapter.exec(
@@ -229,20 +230,30 @@ export const databaseTool: Tool = {
         }
       }
       case 'describe': {
-        const safeSchema = input.schema ?? 'dbo';
-        const tableName = input.tableName || '';
+        const rawTableName = input.tableName || '';
+        const parsed = parseTableReference(rawTableName, input.schema);
+        const safeSchema = parsed.schema ?? 'dbo';
+        const qualifiedInput = parsed.schema ? `${parsed.schema}.${parsed.table}`.toLowerCase() : undefined;
 
         // Try reading from generated client metadata when no custom schemaPath overrides it.
         if (!context?.schemaPath) {
           const metadata = loadMetadata();
           if (metadata && metadata.modelToTable) {
-            const modelEntry = Object.entries(metadata.modelToTable).find(
-              ([modelName, tbl]) =>
-                tbl.toLowerCase() === tableName.toLowerCase() ||
-                modelName.toLowerCase() === tableName.toLowerCase(),
-            );
+            const modelEntry = Object.entries(metadata.modelToTable).find(([modelName, tbl]) => {
+              if (modelName.toLowerCase() === rawTableName.trim().toLowerCase()) return true;
+              const tblParsed = parseTableReference(tbl);
+              if (qualifiedInput) {
+                if (tblParsed.schema) {
+                  return `${tblParsed.schema}.${tblParsed.table}`.toLowerCase() === qualifiedInput;
+                }
+                return ['dbo', 'public'].includes(parsed.schema!.toLowerCase())
+                  && tblParsed.table.toLowerCase() === parsed.table.toLowerCase();
+              }
+              return tblParsed.table.toLowerCase() === parsed.table.toLowerCase();
+            });
             if (modelEntry) {
-              const [modelName] = modelEntry;
+              const [modelName, tbl] = modelEntry;
+              const tblParsed = parseTableReference(tbl);
               const fields = metadata.modelFields[modelName] || {};
               const columns = Object.entries(fields).map(([fieldName, fieldDef]: [string, any]) => {
                 const ts = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || '');
@@ -258,8 +269,8 @@ export const databaseTool: Tool = {
               });
               return {
                 action: 'describe' as const,
-                tableName,
-                schema: safeSchema,
+                tableName: tblParsed.table || parsed.table,
+                schema: input.schema ?? tblParsed.schema ?? safeSchema,
                 source: 'schema' as const,
                 columns,
                 indexes: [{ name: 'PK_id', columns: ['id'], isUnique: true, isPrimary: true }],
@@ -271,11 +282,15 @@ export const databaseTool: Tool = {
         // Fall back to project .an5 schema files when present.
         if (resolveSchemaDir(context?.schemaPath)) {
           const models = await parseModels(context?.schemaPath).catch(() => []);
-          const matched = models.find(
-            (m) =>
-              m.name.toLowerCase() === tableName.toLowerCase() ||
-              (m.tableName || '').toLowerCase() === tableName.toLowerCase(),
-          );
+          const matched = models.find((m) => {
+            if (m.name.toLowerCase() === rawTableName.trim().toLowerCase()) return true;
+            const tblName = (m.tableName || '').toLowerCase();
+            if (qualifiedInput) {
+              if (m.schema) return `${m.schema}.${m.tableName || ''}`.toLowerCase() === qualifiedInput;
+              return ['dbo', 'public'].includes(parsed.schema!.toLowerCase()) && tblName === parsed.table.toLowerCase();
+            }
+            return tblName === parsed.table.toLowerCase();
+          });
           if (matched) {
             const scalarFields = matched.fields.filter((f) => !f.relation);
             const columns = scalarFields.map((f) => ({
@@ -289,8 +304,8 @@ export const databaseTool: Tool = {
             const pkFields = scalarFields.filter((f) => f.isId).map((f) => f.name);
             return {
               action: 'describe' as const,
-              tableName: matched.tableName || tableName,
-              schema: input.schema ?? matched.schema ?? 'dbo',
+              tableName: matched.tableName || parsed.table,
+              schema: input.schema ?? matched.schema ?? parsed.schema ?? 'dbo',
               source: 'schema' as const,
               columns,
               indexes: pkFields.length
@@ -304,7 +319,7 @@ export const databaseTool: Tool = {
         if (!connectionString) {
           return {
             action: 'describe' as const,
-            tableName,
+            tableName: parsed.table,
             schema: safeSchema,
             source: 'database' as const,
             columns: [],
@@ -314,12 +329,12 @@ export const databaseTool: Tool = {
         try {
           const adapter = createAdapter(connectionString);
           const [columns, indexes] = await Promise.all([
-            adapter.describe!(tableName, input.schema),
-            adapter.describeIndexes ? adapter.describeIndexes(tableName, input.schema) : Promise.resolve([]),
+            adapter.describe!(parsed.table, parsed.schema),
+            adapter.describeIndexes ? adapter.describeIndexes(parsed.table, parsed.schema) : Promise.resolve([]),
           ]);
           return {
             action: 'describe' as const,
-            tableName,
+            tableName: parsed.table,
             schema: safeSchema,
             source: 'database' as const,
             adapter: 'an5Adapters',
@@ -329,7 +344,7 @@ export const databaseTool: Tool = {
         } catch (err: any) {
           return {
             action: 'describe' as const,
-            tableName,
+            tableName: parsed.table,
             schema: safeSchema,
             source: 'database' as const,
             columns: [],
