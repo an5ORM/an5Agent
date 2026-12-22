@@ -111,3 +111,49 @@ model Ticket {
     },
   );
 });
+
+test('extractModelModifiers and fallback parser survive closing braces in defaults/views and keep @unique after them', async () => {
+  await withTempSchema(
+    {
+      'settings.an5': `
+model Setting {
+  id        NVARCHAR(64)   @id
+  payload   NVARCHAR(MAX)  @default("{}") @description("Default JSON {}")
+  price     DECIMAL(10, 2)?
+  email     NVARCHAR(255)  @unique
+  accountId NVARCHAR(64)
+  note      NVARCHAR(255)  @description("Mentions @unique in text only")
+  createdAt DATETIME2      @default(now())
+
+  @@index([accountId])
+}
+
+view ActiveSettings {
+  id NVARCHAR(64)
+  @@sql("""
+    SELECT id FROM settings
+    WHERE '}' <> '{'
+  """)
+}
+`,
+    },
+    async (schemaDir) => {
+      const analysis = await analyzeSchema.execute({ schemaPath: schemaDir });
+      // Both Setting and view ActiveSettings exist; view must be excluded cleanly and model @unique/@@index must hold.
+      assert.equal(analysis.summary.totalModels, 1);
+      assert.equal(analysis.issues.some((i) => i.field === 'email' && i.category === 'unique'), false);
+      assert.equal(analysis.issues.some((i) => i.field === 'accountId' && i.category === 'index'), false);
+      assert.equal(analysis.issues.some((i) => i.model === 'ActiveSettings'), false);
+
+      const described = await schemaTool.execute({
+        action: 'describe',
+        modelName: 'Setting',
+        schemaPath: schemaDir,
+      });
+      assert.equal(described.found, true);
+      assert.equal(described.model.fields.find((f) => f.name === 'email').isUnique, true);
+      assert.equal(described.model.fields.find((f) => f.name === 'note').isUnique, false);
+      assert.ok(described.model.indexes.includes('accountId'));
+    },
+  );
+});

@@ -147,6 +147,76 @@ interface ModelModifiers {
   indexedFields: Set<string>;
 }
 
+interface ScannedBlock {
+  kind: 'model' | 'view';
+  name: string;
+  body: string;
+}
+
+const MULTI_WORD_SQL_TYPE =
+  /^(?:DOUBLE\s+PRECISION|CHARACTER\s+VARYING|TIMESTAMP\s+(?:WITH|WITHOUT)\s+TIME\s+ZONE|TIME\s+(?:WITH|WITHOUT)\s+TIME\s+ZONE)(?:\s*\([^)]*\))?(?:\[\]|\?)?/;
+const SINGLE_WORD_TYPE = /^[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?(?:\[\]|\?)?/;
+
+function toggleTripleQuoteState(line: string, inTripleQuote: boolean): boolean {
+  let state = inTripleQuote;
+  let idx = 0;
+  while ((idx = line.indexOf('"""', idx)) !== -1) {
+    state = !state;
+    idx += 3;
+  }
+  return state;
+}
+
+/** Scans top-level `model` and `view` blocks without truncating on `}` inside attributes or triple-quoted `@@sql`. */
+function scanSchemaBlocks(content: string): ScannedBlock[] {
+  const blocks: ScannedBlock[] = [];
+  let current: { kind: 'model' | 'view'; name: string; lines: string[] } | null = null;
+  let inTripleQuote = false;
+
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!inTripleQuote) {
+      const header = trimmed.match(/^(model|view)\s+(\w+)\s*\{/);
+      if (header?.[1] && header[2]) {
+        if (current) {
+          blocks.push({ kind: current.kind, name: current.name, body: current.lines.join('\n') });
+        }
+        current = { kind: header[1] as 'model' | 'view', name: header[2], lines: [] };
+        continue;
+      }
+      if (trimmed === '}') {
+        if (current) {
+          blocks.push({ kind: current.kind, name: current.name, body: current.lines.join('\n') });
+          current = null;
+        }
+        continue;
+      }
+    }
+    inTripleQuote = toggleTripleQuoteState(line, inTripleQuote);
+    if (current) current.lines.push(line);
+  }
+  if (current) {
+    blocks.push({ kind: current.kind, name: current.name, body: current.lines.join('\n') });
+  }
+  return blocks;
+}
+
+function splitFieldLine(line: string): { fieldName: string; rawType: string; attrs: string } | null {
+  const head = line.match(/^(\S+)\s+([\s\S]+)$/);
+  if (!head?.[1] || !head[2]) return null;
+  const fieldName = head[1];
+  const remainder = head[2].trim();
+  const typeMatch = remainder.match(MULTI_WORD_SQL_TYPE) ?? remainder.match(SINGLE_WORD_TYPE);
+  if (!typeMatch) return null;
+  const rawType = typeMatch[0];
+  const attrs = remainder.slice(rawType.length).trim();
+  return { fieldName, rawType, attrs };
+}
+
+function stripDescriptions(attrs: string): string {
+  return attrs.replace(/@description\("((?:[^"\\]|\\.)*)"\)/g, '').trim();
+}
+
 function parseDirectiveFieldList(rawList: string): string[] {
   return rawList
     .split(',')
@@ -156,14 +226,7 @@ function parseDirectiveFieldList(rawList: string): string[] {
 
 function extractModelModifiersFromContent(content: string): Map<string, ModelModifiers> {
   const result = new Map<string, ModelModifiers>();
-  const blockRegex = /\b(model|view)\s+(\w+)\s*\{([^}]*)\}/g;
-  let match: RegExpExecArray | null;
-  while ((match = blockRegex.exec(content)) !== null) {
-    const kind = match[1];
-    const name = match[2];
-    const body = match[3] ?? '';
-    if (!name) continue;
-
+  for (const { kind, name, body } of scanSchemaBlocks(content)) {
     const uniqueFields = new Set<string>();
     const indexedFields = new Set<string>();
 
@@ -190,15 +253,15 @@ function extractModelModifiersFromContent(content: string): Map<string, ModelMod
     for (const rawLine of body.split('\n')) {
       const line = rawLine.trim();
       if (!line || line.startsWith('//') || line.startsWith('@@')) continue;
-      const parts = line.split(/\s+/);
-      const fieldName = parts[0];
-      if (!fieldName) continue;
-      if (line.includes('@id') || line.includes('@index')) {
-        indexedFields.add(fieldName);
+      const parsed = splitFieldLine(line);
+      if (!parsed) continue;
+      const attrs = stripDescriptions(parsed.attrs);
+      if (/(?:^|\s)@id(?![\w])/.test(attrs) || /(?:^|\s)@index(?:\s*\(|(?![\w]))/.test(attrs)) {
+        indexedFields.add(parsed.fieldName);
       }
-      if (line.includes('@unique')) {
-        uniqueFields.add(fieldName);
-        indexedFields.add(fieldName);
+      if (/(?:^|\s)@unique(?:\s*\([^)]*\)|(?![\w]))/.test(attrs)) {
+        uniqueFields.add(parsed.fieldName);
+        indexedFields.add(parsed.fieldName);
       }
     }
 
@@ -388,43 +451,37 @@ export function defaultSchemaPath(): string | undefined {
 function parseAn5Content(content: string): ParsedSchemaModel[] {
   const models: ParsedSchemaModel[] = [];
   const modifierMap = extractModelModifiersFromContent(content);
-  const blockRegex = /\b(model|view)\s+(\w+)\s*\{([^}]*)\}/g;
-  let match: RegExpExecArray | null;
-  while ((match = blockRegex.exec(content)) !== null) {
-    const kind = match[1];
-    const name = match[2] ?? '';
-    const body = match[3];
-    if (body === undefined) continue;
+  for (const { kind, name, body } of scanSchemaBlocks(content)) {
     const mods = modifierMap.get(name);
     const fields: ParsedSchemaField[] = [];
     const relations: ParsedSchemaRelation[] = [];
     const lines = body.split('\n').map((l) => l.trim()).filter(Boolean);
     for (const line of lines) {
       if (line.startsWith('//') || line.startsWith('@@')) continue;
-      const parts = line.split(/\s+/);
-      if (parts.length < 2) continue;
-      const fieldName = parts[0] ?? '';
-      const fieldType = parts[1] ?? '';
-      const attrs = line.substring(line.indexOf(fieldType) + fieldType.length).trim();
-      const isId = attrs.includes('@id');
-      const isUnique = attrs.includes('@unique') || Boolean(mods?.uniqueFields.has(fieldName));
-      const isIndexed = isId || isUnique || attrs.includes('@index') || Boolean(mods?.indexedFields.has(fieldName));
-      const hasDefault = attrs.includes('@default');
-      const dbMatch = attrs.match(/@db\.(\w+)/);
+      const parsed = splitFieldLine(line);
+      if (!parsed) continue;
+      const { fieldName, rawType: fieldType, attrs } = parsed;
+      const attrsWithoutDesc = stripDescriptions(attrs);
+      const isId = /(?:^|\s)@id(?![\w])/.test(attrsWithoutDesc);
+      const isUnique = /(?:^|\s)@unique(?:\s*\([^)]*\)|(?![\w]))/.test(attrsWithoutDesc) || Boolean(mods?.uniqueFields.has(fieldName));
+      const isIndexed = isId || isUnique || /(?:^|\s)@index(?:\s*\(|(?![\w]))/.test(attrsWithoutDesc) || Boolean(mods?.indexedFields.has(fieldName));
+      const hasDefault = /(?:^|\s)@default\s*\(/.test(attrsWithoutDesc);
+      const dbMatch = attrsWithoutDesc.match(/@db\.(\w+)/);
       const dbType = dbMatch ? dbMatch[1] : undefined;
-      const relMatch = line.match(/(\w+)\s+(\w+)\s+@relation\(([^)]*)\)/);
-      const lineDescription = line.match(/@description\("(.+)"\)/)?.[1];
+      const relMatch = attrsWithoutDesc.match(/@relation\(([^)]*)\)/);
+      const baseType = fieldType.replace(/\[\]|\?$/g, '');
+      const lineDescription = attrs.match(/@description\("((?:[^"\\]|\\.)*)"\)/)?.[1];
       if (relMatch) {
-        const relArgs = relMatch[3] ?? '';
+        const relArgs = relMatch[1] ?? '';
         const fk = relArgs.match(/fields:\s*\[([^\]]+)\]/)?.[1]?.split(',')[0]?.trim();
         const ref = relArgs.match(/references:\s*\[([^\]]+)\]/)?.[1]?.split(',')[0]?.trim();
         relations.push({
-          fromField: relMatch[1] ?? fieldName,
-          toModel: relMatch[2] ?? '',
+          fromField: fieldName,
+          toModel: baseType,
           toField: ref || 'id',
           ...(fk ? { foreignKey: fk } : {}),
           type: 'many-to-one',
-          ...(lineDescription ? { description: lineDescription } : {}),
+          ...(lineDescription !== undefined ? { description: lineDescription } : {}),
         });
       }
       fields.push({
@@ -436,23 +493,23 @@ function parseAn5Content(content: string): ParsedSchemaModel[] {
         isId,
         hasDefault,
         ...(dbType ? { dbType } : {}),
-        ...(relMatch?.[2] ? { relation: relMatch[2] } : {}),
-        ...(lineDescription ? { description: lineDescription } : {}),
+        ...(relMatch ? { relation: baseType } : {}),
+        ...(lineDescription !== undefined ? { description: lineDescription } : {}),
       });
     }
-    const tableName = body.match(/@@map\("([^"]+)"\)/)?.[1];
-    const schemaName = body.match(/@@schema\("([^"]+)"\)/)?.[1];
-    const modelDescription = body.match(/@@description\("(.+)"\)/)?.[1];
+    const tableName = body.match(/^\s*@@map\("((?:[^"\\]|\\.)+)"\)/m)?.[1];
+    const schemaValue = body.match(/^\s*@@schema\("((?:[^"\\]|\\.)*)"\)/m)?.[1];
+    const modelDescription = body.match(/^\s*@@description\("((?:[^"\\]|\\.)*)"\)/m)?.[1];
     const indexes = mods ? Array.from(mods.indexedFields) : [];
     models.push({
       name,
       ...(tableName ? { tableName } : {}),
-      ...(schemaName ? { schema: schemaName } : {}),
+      ...(schemaValue !== undefined ? { schema: schemaValue } : {}),
       isView: kind === 'view',
       ...(indexes.length > 0 ? { indexes } : {}),
       fields,
       relations,
-      ...(modelDescription ? { description: modelDescription } : {}),
+      ...(modelDescription !== undefined ? { description: modelDescription } : {}),
     });
   }
   return models;
