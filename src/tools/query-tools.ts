@@ -4,7 +4,16 @@ import { parseModels, resolveSchemaDir, type ParsedSchemaModel } from './schema-
 
 export type SqlDialect = 'mssql' | 'postgres' | 'mysql' | 'sqlite';
 
-const DIALECT_VALUES = ['mssql', 'tsql', 'postgres', 'postgresql', 'mysql', 'sqlite'] as const;
+const DIALECT_VALUES = [
+  'mssql',
+  'tsql',
+  'postgres',
+  'postgresql',
+  'mysql',
+  'mysql2',
+  'mariadb',
+  'sqlite',
+] as const;
 export type DialectInput = (typeof DIALECT_VALUES)[number];
 
 const DIALECT_LABELS: Record<SqlDialect, string> = {
@@ -18,12 +27,24 @@ const DIALECT_LABELS: Record<SqlDialect, string> = {
 export function detectDialectFromConnectionString(connectionString?: string): SqlDialect | undefined {
   if (!connectionString) return undefined;
   const trimmed = connectionString.trim();
+  if (!trimmed) return undefined;
   if (/^(sqlite:|file:|:memory:$)/i.test(trimmed) || /\.(sqlite|sqlite3|db)(\?|$)/i.test(trimmed)) {
     return 'sqlite';
   }
-  if (/^postgres(ql)?:/i.test(trimmed)) return 'postgres';
-  if (/^mysql:/i.test(trimmed)) return 'mysql';
-  if (/^(mssql|sqlserver):/i.test(trimmed) || /server=/i.test(trimmed)) return 'mssql';
+  if (/^postgres(?:ql)?:/i.test(trimmed)) return 'postgres';
+  if (/^(?:mysql2?|mariadb):/i.test(trimmed)) return 'mysql';
+  if (/^(mssql|sqlserver):/i.test(trimmed)) return 'mssql';
+  // Check ADO-style keyword strings only after URL scheme matching so MySQL
+  // (`Server=...;Port=3306;...`) and PostgreSQL (`Host=...;Port=5432;...`) are
+  // not misclassified as SQL Server.
+  if (/(?:^|;)\s*port\s*=\s*3306\b/i.test(trimmed)) return 'mysql';
+  if (
+    /(?:^|;)\s*host\s*=/i.test(trimmed) &&
+    /(?:^|;)\s*(?:port\s*=\s*5432\b|dbname\s*=|sslmode\s*=)/i.test(trimmed)
+  ) {
+    return 'postgres';
+  }
+  if (/(?:^|;)\s*(?:server|data source)\s*=/i.test(trimmed)) return 'mssql';
   return undefined;
 }
 
@@ -33,7 +54,7 @@ export function resolveSqlDialect(dialect?: string, connectionString?: string): 
     const normalized = dialect.trim().toLowerCase();
     if (normalized === 'mssql' || normalized === 'tsql') return 'mssql';
     if (normalized === 'postgres' || normalized === 'postgresql') return 'postgres';
-    if (normalized === 'mysql') return 'mysql';
+    if (normalized === 'mysql' || normalized === 'mysql2' || normalized === 'mariadb') return 'mysql';
     if (normalized === 'sqlite') return 'sqlite';
   }
   return detectDialectFromConnectionString(connectionString) ?? 'mssql';
@@ -79,7 +100,7 @@ const queryInputSchema = z.object({
   dialect: z
     .enum(DIALECT_VALUES)
     .optional()
-    .describe('SQL dialect (mssql, tsql, postgres, postgresql, mysql, sqlite)'),
+    .describe('SQL dialect (mssql, tsql, postgres, postgresql, mysql, mysql2, mariadb, sqlite)'),
 });
 
 const queryOutputSchema = z.discriminatedUnion('action', [

@@ -46,6 +46,33 @@ test('query(generate) emits dialect-appropriate SQL for mssql, postgres, mysql, 
   assert.match(mysql.sql, /SELECT `id`, `email`, `name`, `createdAt`\nFROM `users`/);
   assert.doesNotMatch(mysql.sql, /NOLOCK|dbo/i);
 
+  const mariadb = await queryTool.execute(
+    { action: 'generate', description: 'list all users', dialect: 'mariadb' },
+    { schemaPath: schemaDir },
+  );
+  assert.equal(mariadb.dialect, 'mysql');
+  assert.match(mariadb.sql, /FROM `users`/);
+
+  const mysql2Ado = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'Server=db.internal;Port=3306;Database=app;Uid=root;Pwd=pw' },
+  );
+  assert.equal(mysql2Ado.dialect, 'mysql');
+  assert.match(mysql2Ado.sql, /FROM `users`/);
+
+  const pgAdo = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'Host=pg.internal;Port=5432;DbName=app;Username=postgres' },
+  );
+  assert.equal(pgAdo.dialect, 'postgres');
+  assert.match(pgAdo.sql, /FROM "users"/);
+
+  const mysqlUri = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'mysql2://root:pw@localhost:3306/app' },
+  );
+  assert.equal(mysqlUri.dialect, 'mysql');
+
   const sqlite = await queryTool.execute(
     { action: 'generate', description: 'count orders', dialect: 'sqlite' },
     { schemaPath: schemaDir },
@@ -201,6 +228,15 @@ test('An5Agent.process routes all 8 languages and forwards SQL dialect context',
   assert.ok(queryCall);
   assert.equal(queryCall.output.dialect, 'postgres');
   assert.match(queryCall.output.sql, /FROM "users"/);
+
+  const mariadbRes = await agent.process({
+    userQuestion: 'Generate a MariaDB query to list all users',
+    toolContext: { schemaPath },
+  });
+  const mariadbCall = mariadbRes.toolCalls.find((c) => c.tool === 'query');
+  assert.ok(mariadbCall);
+  assert.equal(mariadbCall.output.dialect, 'mysql');
+  assert.match(mariadbCall.output.sql, /FROM `users`/);
 });
 
 test('database(describe) falls back to .an5 schema and returns SQLite indexes when connected', async () => {

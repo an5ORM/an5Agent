@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Connection-string & SQL dialect detection parity (`src/tools/query-tools.ts`, `src/index.ts`)** — added `mysql2://` and `mariadb://` scheme support plus `mysql2`/`mariadb` dialect aliases across `detectDialectFromConnectionString()`, `resolveSqlDialect()`, `queryTool`, and `detectQuestionSqlDialect()`, and classified ADO MySQL (`Server=...;Port=3306;...`) and ADO PostgreSQL (`Host=...;Port=5432|DbName=...`) strings before falling back to MSSQL `Server=` detection so queries avoid emitting T-SQL brackets/`WITH (NOLOCK)` for MySQL or PostgreSQL databases; verified in `test/query-tools.test.js`.
+
 ## [0.3.3] - 2026-12-14
 
 ### Added

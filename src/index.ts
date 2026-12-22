@@ -244,7 +244,7 @@ function isClientCodeRequest(question: string): boolean {
 function detectQuestionSqlDialect(question: string): 'mssql' | 'postgres' | 'mysql' | 'sqlite' | undefined {
   const q = question.toLowerCase();
   if (/\b(postgres|postgresql)\b/.test(q)) return 'postgres';
-  if (/\bmysql\b/.test(q)) return 'mysql';
+  if (/\b(mysql|mysql2|mariadb)\b/.test(q)) return 'mysql';
   if (/\bsqlite\b/.test(q)) return 'sqlite';
   if (/\b(mssql|t-?sql|sql\s*server)\b/.test(q)) return 'mssql';
   return undefined;
