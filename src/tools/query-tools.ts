@@ -28,23 +28,33 @@ export function detectDialectFromConnectionString(connectionString?: string): Sq
   if (!connectionString) return undefined;
   const trimmed = connectionString.trim();
   if (!trimmed) return undefined;
-  if (/^(sqlite:|file:|:memory:$)/i.test(trimmed) || /\.(sqlite|sqlite3|db)(\?|$)/i.test(trimmed)) {
-    return 'sqlite';
-  }
-  if (/^postgres(?:ql)?:/i.test(trimmed)) return 'postgres';
+  if (/^postgres(?:ql)?:\/\//i.test(trimmed) || /^postgres(?:ql)?:/i.test(trimmed)) return 'postgres';
   if (/^(?:mysql2?|mariadb):/i.test(trimmed)) return 'mysql';
   if (/^(mssql|sqlserver):/i.test(trimmed)) return 'mssql';
-  // Check ADO-style keyword strings only after URL scheme matching so MySQL
+  const basePath = trimmed.split('?')[0] ?? trimmed;
+  if (
+    /^(?:sqlite:|file:|:memory:$)/i.test(trimmed)
+    || /\.(?:sqlite|sqlite3|db)$/i.test(basePath)
+    || /(?:^|;)\s*(?:data\s*source|datasource)\s*=\s*(?::memory:|[^;]*\.(?:sqlite|sqlite3|db))(?:\s*(?:;|$))/i.test(trimmed)
+  ) {
+    return 'sqlite';
+  }
+  // Check ADO-style keyword strings only after URL scheme and SQLite checks so MySQL
   // (`Server=...;Port=3306;...`) and PostgreSQL (`Host=...;Port=5432;...`) are
   // not misclassified as SQL Server.
-  if (/(?:^|;)\s*port\s*=\s*3306\b/i.test(trimmed)) return 'mysql';
+  if (/(?:^|;)\s*(?:port\s*=\s*3306\b|(?:allowpublickeyretrieval|allowuservariables)\s*=)/i.test(trimmed)) {
+    return 'mysql';
+  }
   if (
-    /(?:^|;)\s*host\s*=/i.test(trimmed) &&
-    /(?:^|;)\s*(?:port\s*=\s*5432\b|dbname\s*=|sslmode\s*=)/i.test(trimmed)
+    /(?:^|;|\s)port\s*=\s*5432\b/i.test(trimmed)
+    || (
+      /(?:^|;|\s)host\s*=/i.test(trimmed)
+      && /(?:^|;|\s)(?:dbname|sslmode|ssl\s*mode|username|database|user|user\s*id|uid|password|pwd)\s*=/i.test(trimmed)
+    )
   ) {
     return 'postgres';
   }
-  if (/(?:^|;)\s*(?:server|data source)\s*=/i.test(trimmed)) return 'mssql';
+  if (/(?:^|;)\s*(?:server|data\s*source|datasource)\s*=/i.test(trimmed)) return 'mssql';
   return undefined;
 }
 
@@ -73,12 +83,12 @@ function inferDialectFromSql(sql: string): SqlDialect | undefined {
 function quoteIdent(name: string, dialect: SqlDialect): string {
   switch (dialect) {
     case 'mssql':
-      return `[${name}]`;
+      return `[${name.replace(/\]/g, ']]')}]`;
     case 'mysql':
-      return `\`${name}\``;
+      return `\`${name.replace(/`/g, '``')}\``;
     case 'postgres':
     case 'sqlite':
-      return `"${name}"`;
+      return `"${name.replace(/"/g, '""')}"`;
   }
 }
 

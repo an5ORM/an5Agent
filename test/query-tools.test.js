@@ -78,6 +78,36 @@ test('query(generate) emits dialect-appropriate SQL for mssql, postgres, mysql, 
     { schemaPath: schemaDir },
   );
   assert.equal(sqlite.dialect, 'sqlite');
+
+  const sqliteAdo = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'Data Source=./app.db;Mode=ReadWrite' },
+  );
+  assert.equal(sqliteAdo.dialect, 'sqlite');
+
+  const sqliteMemoryAdo = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'Data Source=:memory:' },
+  );
+  assert.equal(sqliteMemoryAdo.dialect, 'sqlite');
+
+  const mssqlDataSource = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'Data Source=sqlhost,1433;Initial Catalog=app;User ID=sa' },
+  );
+  assert.equal(mssqlDataSource.dialect, 'mssql');
+
+  const mysqlFlagAdo = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'Server=localhost;AllowPublicKeyRetrieval=True;Database=app' },
+  );
+  assert.equal(mysqlFlagAdo.dialect, 'mysql');
+
+  const pgSslModeAdo = await queryTool.execute(
+    { action: 'generate', description: 'list all users' },
+    { schemaPath: schemaDir, connectionString: 'Host=pg.internal;Database=app;SSL Mode=Require' },
+  );
+  assert.equal(pgSslModeAdo.dialect, 'postgres');
   assert.match(sqlite.sql, /SELECT COUNT\(\*\) AS "orderCount"\nFROM "orders";/);
 });
 
