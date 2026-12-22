@@ -196,7 +196,7 @@ const databaseOutputSchema = z.discriminatedUnion('action', [
 export const databaseTool: Tool = {
   name: 'database',
   description:
-    'Database operations. Actions: execute (run SELECT query), describe (table structure), health (connection check).',
+    'Database operations. Actions: execute (run read-only SELECT or WITH ... SELECT query), describe (table structure), health (connection check).',
   inputSchema: databaseInputSchema,
   outputSchema: databaseOutputSchema,
   async execute(input: z.infer<typeof databaseInputSchema>, context) {

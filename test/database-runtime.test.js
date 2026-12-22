@@ -58,12 +58,22 @@ test('database(describe) resolves schema-qualified @@schema models from .an5 fil
 });
 
 test('database rejects writes before connecting and reports correct mock row count', async () => {
-  for (const sql of ['SELECT 1; DELETE FROM users', 'SELECT * INTO copy FROM users']) {
+  for (const sql of [
+    'SELECT 1; DELETE FROM users',
+    'SELECT * INTO copy FROM users',
+    'TRUNCATE TABLE users',
+    'WITH deleted AS (DELETE FROM users RETURNING *) SELECT * FROM deleted',
+    'WITH src AS (SELECT 1 AS id) INSERT INTO users SELECT id FROM src',
+    'PRAGMA table_info(users)',
+  ]) {
     assert.equal((await databaseTool.execute({ action: 'execute', sql })).success, false);
   }
   const result = await databaseTool.execute({ action: 'execute', sql: "SELECT ';' AS value" });
   assert.equal(result.adapter, 'mock');
   assert.equal(result.rowCount, result.rows.length);
+  const cteResult = await databaseTool.execute({ action: 'execute', sql: 'WITH cte AS (SELECT id FROM users) SELECT id FROM cte' });
+  assert.equal(cteResult.success, true);
+  assert.equal(cteResult.adapter, 'mock');
   const described = await databaseTool.execute({ action: 'describe', tableName: 'nonexistent_review_table' });
   assert.deepEqual(described.columns, []);
   assert.match(described.error, /No connection string/);
@@ -76,6 +86,7 @@ test('database executes, describes and checks health through installed SQLite ad
   const adapter = createAn5Adapter({ connectionString });
   try {
     await adapter.exec('CREATE TABLE review_unique_table (key INTEGER PRIMARY KEY, value TEXT)');
+    await adapter.exec("INSERT INTO review_unique_table (key, value) VALUES (1, 'one'), (2, 'two')");
     await adapter.$disconnect();
     const health = await databaseTool.execute({ action: 'health', connectionString });
     assert.equal(health.connected, true, health.error);
@@ -83,6 +94,14 @@ test('database executes, describes and checks health through installed SQLite ad
     const result = await databaseTool.execute({ action: 'execute', connectionString, sql: 'SELECT @value AS value', params: { value: 42 } });
     assert.equal(result.success, true, result.error);
     assert.equal(result.rows[0].value, 42);
+    const cteExec = await databaseTool.execute({
+      action: 'execute',
+      connectionString,
+      sql: 'WITH filtered AS (SELECT key, value FROM review_unique_table WHERE key = @target) SELECT key, value FROM filtered',
+      params: { target: 2 },
+    });
+    assert.equal(cteExec.success, true, cteExec.error);
+    assert.deepEqual(cteExec.rows, [{ key: 2, value: 'two' }]);
     const described = await databaseTool.execute({ action: 'describe', connectionString, tableName: 'review_unique_table' });
     assert.equal(described.error, undefined);
     assert.equal(described.columns[0].isPrimaryKey, true);

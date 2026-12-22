@@ -1,6 +1,34 @@
-/** Conservative guard for one SELECT; quoted text and comments are not SQL keywords.
+/** Conservative guard for one read-only SELECT or CTE (WITH ... SELECT); quoted text and comments are not SQL keywords.
  * Database permissions remain the authority for functions with side effects.
  */
+const READ_ONLY_FORBIDDEN_TOKENS = new Set([
+  'INTO',
+  'INSERT',
+  'UPDATE',
+  'DELETE',
+  'MERGE',
+  'CREATE',
+  'ALTER',
+  'DROP',
+  'TRUNCATE',
+  'REPLACE',
+  'GRANT',
+  'REVOKE',
+  'EXEC',
+  'EXECUTE',
+  'CALL',
+  'OUTFILE',
+  'DUMPFILE',
+  'LOCK',
+  'PRAGMA',
+  'ATTACH',
+  'DETACH',
+  'VACUUM',
+  'REINDEX',
+  'COPY',
+  'RETURNING',
+]);
+
 export function assertSelectQuery(sql: string): void {
   const tokens: string[] = [];
   let ended = false;
@@ -46,8 +74,11 @@ export function assertSelectQuery(sql: string): void {
     if (word) { tokens.push(word.toUpperCase()); i += word.length; }
     else i++;
   }
-  if (tokens[0] !== 'SELECT') throw new Error('Only SELECT statements are allowed.');
-  if (tokens.some(token => ['INTO', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'CREATE', 'ALTER', 'DROP', 'EXEC', 'EXECUTE', 'CALL', 'OUTFILE', 'DUMPFILE', 'LOCK'].includes(token))) {
+  const startsWithReadOnly = tokens[0] === 'SELECT' || (tokens[0] === 'WITH' && tokens.includes('SELECT'));
+  if (!startsWithReadOnly) {
+    throw new Error('Only SELECT (or read-only WITH ... SELECT) statements are allowed.');
+  }
+  if (tokens.some(token => READ_ONLY_FORBIDDEN_TOKENS.has(token))) {
     throw new Error('Only read-only SELECT statements are allowed.');
   }
 }
