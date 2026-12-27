@@ -110,3 +110,78 @@ test('database executes, describes and checks health through installed SQLite ad
     assert.equal((await databaseTool.execute({ action: 'health', connectionString })).connected, true);
   } finally { await adapter.$disconnect(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('database(health) checks external vector stores and metadata parser preserves isId', async () => {
+  const { tryLoadFromFile } = require('../dist/tools/metadata');
+  const originalFetch = global.fetch;
+  try {
+    global.fetch = async (url) => {
+      if (String(url).includes('healthy-nbase')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          async text() { return JSON.stringify({ status: 'ok' }); },
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        headers: new Map([['content-type', 'application/json']]),
+        async text() { return JSON.stringify({ status: 'error', error: 'NBase index warming up' }); },
+      };
+    };
+
+    const up = await databaseTool.execute({ action: 'health', connectionString: 'nbase://healthy-nbase:1307' });
+    assert.equal(up.connected, true, up.error);
+    assert.equal(up.serverVersion, 'nbase');
+    assert.equal(up.databaseName, 'http://healthy-nbase:1307');
+
+    const down = await databaseTool.execute({ action: 'health', connectionString: 'nbase://down-nbase:1307' });
+    assert.equal(down.connected, false);
+    assert.match(down.error, /health check failed/i);
+
+    const qdrantDown = await databaseTool.execute({ action: 'health', connectionString: 'qdrant://down-qdrant:6333/docs' });
+    assert.equal(qdrantDown.connected, false);
+    assert.match(qdrantDown.error, /503|unavailable|failed/i);
+
+    const sheetsHealth = await databaseTool.execute({
+      action: 'health',
+      connectionString: 'googlesheets://sp_agent_health;apiKey=test_key',
+    });
+    assert.equal(sheetsHealth.connected, true, sheetsHealth.error);
+    assert.equal(sheetsHealth.serverVersion, 'googlesheets');
+    assert.equal(sheetsHealth.databaseName, 'sp_agent_health');
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  const metaDir = fs.mkdtempSync(path.join(os.tmpdir(), 'an5-agent-meta-pk-'));
+  try {
+    const metaPath = path.join(metaDir, 'an5Metadata.ts');
+    fs.writeFileSync(
+      metaPath,
+      'export const modelToTable = { CustomCounter: "counters" };\n'
+      + 'export const modelFields = { CustomCounter: { seq: { ts: "number", sql: "INT", isId: true }, label: { ts: "string", sql: "NVARCHAR(100)", isId: false } } };\n'
+      + 'export const relationMap = { CustomCounter: {} };\n',
+    );
+    const parsedMeta = tryLoadFromFile(metaPath);
+    assert.equal(parsedMeta.modelFields.CustomCounter.seq.isId, true);
+    assert.equal(parsedMeta.modelFields.CustomCounter.label.isId, false);
+
+    fs.writeFileSync(
+      path.join(metaDir, 'counter.an5'),
+      'model CustomCounter {\n  seq   INT @id\n  label NVARCHAR(100)\n  @@map("counters")\n}\n',
+    );
+    const described = await databaseTool.execute(
+      { action: 'describe', tableName: 'CustomCounter' },
+      { schemaPath: metaDir },
+    );
+    assert.equal(described.source, 'schema');
+    assert.equal(described.columns.find((c) => c.name === 'seq').isPrimaryKey, true);
+    assert.equal(described.columns.find((c) => c.name === 'label').isPrimaryKey, false);
+    assert.deepEqual(described.indexes, [{ name: 'PK_counters', columns: ['seq'], isUnique: true, isPrimary: true }]);
+  } finally {
+    fs.rmSync(metaDir, { recursive: true, force: true });
+  }
+});

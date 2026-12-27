@@ -7,10 +7,53 @@ type Provider = 'mssql' | 'postgres' | 'mysql' | 'sqlite' | 'googlesheets';
 export interface Metadata {
   modelToTable: Record<string, string>;
   relationMap: Record<string, any>;
-  modelFields: Record<string, Record<string, { ts: string; sql: string; description?: string }>>;
+  modelFields: Record<string, Record<string, { ts: string; sql: string; isId?: boolean; description?: string }>>;
 }
 
-function tryLoadFromFile(filePath: string): Metadata | null {
+function findClosingBrace(text: string, openIdx: number): number {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inStr) {
+      if (esc) { esc = false; } else if (ch === '\\') { esc = true; } else if (ch === '"') { inStr = false; }
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length;
+}
+
+function scanObjectBlocks(body: string, onObject: (key: string, inner: string) => void, onString?: (key: string, value: string) => void): void {
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /[\s,]/.test(body[i]!)) i += 1;
+    if (i >= body.length) break;
+    const objKey = body.slice(i).match(/^(\w+)\s*:\s*\{/);
+    if (objKey) {
+      const openIdx = i + objKey[0].length - 1;
+      const closeIdx = findClosingBrace(body, openIdx);
+      onObject(objKey[1]!, body.slice(openIdx + 1, closeIdx));
+      i = closeIdx + 1;
+      continue;
+    }
+    const strKey = body.slice(i).match(/^(\w+)\s*:\s*"((?:\\.|[^"\\])*)"/);
+    if (strKey) {
+      onString?.(strKey[1]!, strKey[2]!.replace(/\\"/g, '"'));
+      i += strKey[0].length;
+      continue;
+    }
+    i += 1;
+  }
+}
+
+export function tryLoadFromFile(filePath: string): Metadata | null {
   try {
     const absPath = path.resolve(filePath);
     if (!fs.existsSync(absPath)) return null;
@@ -35,53 +78,37 @@ function tryLoadFromFile(filePath: string): Metadata | null {
       });
     }
 
-    // Extract modelFields — supports both old flat format and new { ts, sql } format
-    const mfMatch = cleaned.match(/export\s+const\s+modelFields[^=]+=\s*\{([\s\S]+?)\};/);
-    const modelFields: Record<string, Record<string, { ts: string; sql: string; description?: string }>> = {};
-    if (mfMatch) {
-      const block = mfMatch[1] ?? '';
-      const modelBlocks = block.match(/(\w+)\s*:\s*\{([^}]+)\}/g);
-      if (modelBlocks) {
-        modelBlocks.forEach((mb: string) => {
-          const m = mb.match(/(\w+)\s*:\s*\{([^}]+)\}/);
-          if (m) {
-            const fields: Record<string, { ts: string; sql: string; description?: string }> = {};
-            const fieldBlock = m[2] ?? '';
-            // A description may contain commas, so entries are split on the
-            // `fieldName:` boundary rather than on every comma.
-            fieldBlock.split(/(?=\w+\s*:)/).forEach((fv: string) => {
-              // New format: fieldName: { ts: "...", sql: "...", description: "..." }
-              const entry = fv.trim().match(/^(\w+)\s*:\s*\{([\s\S]*)\}$/);
-              if (entry?.[1] !== undefined && entry[2] !== undefined) {
-                const body = entry[2];
-                const ts = body.match(/\bts\s*:\s*"([^"]*)"/)?.[1];
-                const sql = body.match(/\bsql\s*:\s*"([^"]*)"/)?.[1];
-                const description = body.match(/\bdescription\s*:\s*"([^"]*)"/)?.[1];
-                if (ts !== undefined) {
-                  fields[entry[1]] = {
-                    ts,
-                    sql: sql ?? '',
-                    ...(description ? { description } : {}),
-                  };
-                }
-                return;
-              }
-              // Legacy format: fieldName: "type"
-              const oldFmt = fv.trim().match(/(\w+)\s*:\s*"([^"]+)"/);
-              if (oldFmt) {
-                const ok = oldFmt[1];
-                const raw = oldFmt[2];
-                if (ok === undefined || raw === undefined) return;
-                const clean = raw.replace('?', '');
-                const sqlType = mapLegacyTsToSql(clean);
-                fields[ok] = { ts: raw, sql: sqlType };
-              }
-            });
-            const modelKey = m[1];
-            if (modelKey !== undefined) modelFields[modelKey] = fields;
-          }
-        });
-      }
+    // Extract modelFields — supports both legacy flat format and nested { ts, sql, isId } format.
+    const mfStart = cleaned.match(/export\s+const\s+modelFields[^=]+=\s*\{/);
+    const modelFields: Record<string, Record<string, { ts: string; sql: string; isId?: boolean; description?: string }>> = {};
+    if (mfStart && mfStart.index !== undefined) {
+      const openIdx = mfStart.index + mfStart[0].length - 1;
+      const closeIdx = findClosingBrace(cleaned, openIdx);
+      const block = cleaned.slice(openIdx + 1, closeIdx);
+      scanObjectBlocks(block, (modelKey, fieldBlock) => {
+        const fields: Record<string, { ts: string; sql: string; isId?: boolean; description?: string }> = {};
+        scanObjectBlocks(
+          fieldBlock,
+          (fieldKey, fieldBody) => {
+            const ts = fieldBody.match(/\bts\s*:\s*"([^"]*)"/)?.[1];
+            const sql = fieldBody.match(/\bsql\s*:\s*"([^"]*)"/)?.[1];
+            const isIdRaw = fieldBody.match(/\bisId\s*:\s*(true|false)\b/)?.[1];
+            const description = fieldBody.match(/\bdescription\s*:\s*"((?:\\.|[^"\\])*)"/)?.[1];
+            if (ts !== undefined) {
+              fields[fieldKey] = {
+                ts,
+                sql: sql ?? '',
+                ...(isIdRaw !== undefined ? { isId: isIdRaw === 'true' } : {}),
+                ...(description ? { description: description.replace(/\\"/g, '"') } : {}),
+              };
+            }
+          },
+          (fieldKey, rawTs) => {
+            fields[fieldKey] = { ts: rawTs, sql: mapLegacyTsToSql(rawTs.replace('?', '')) };
+          },
+        );
+        modelFields[modelKey] = fields;
+      });
     }
 
     // Extract relationMap

@@ -131,17 +131,45 @@ function createAdapter(connectionString: string): DatabaseAdapter {
   };
   return {
     exec: (q, p) => run(adapter => adapter.exec(q, p)),
-    describe: (table, schema) => run(adapter => describeColumns(adapter, table, schema)),
-    describeIndexes: (table, schema) => run(adapter => describeTableIndexes(adapter, table, schema)),
+    describe: (table, schema) => run(async adapter => {
+      if (adapter?.vectorStoreOnly === true || adapter?.nbaseOnly === true) {
+        throw new Error(`Table introspection is unsupported for vector-only provider "${adapter.dialect}".`);
+      }
+      return describeColumns(adapter, table, schema);
+    }),
+    describeIndexes: (table, schema) => run(async adapter => {
+      if (adapter?.vectorStoreOnly === true || adapter?.nbaseOnly === true) {
+        return [];
+      }
+      return describeTableIndexes(adapter, table, schema);
+    }),
     version: () => run(async adapter => {
+      const dialect = typeof adapter?.dialect === 'string' ? adapter.dialect : undefined;
+      if (adapter?.vectorStoreOnly === true || adapter?.nbaseOnly === true) {
+        if (typeof adapter.$vectorHealth === 'function') {
+          const health = await adapter.$vectorHealth();
+          if (!health?.ok) {
+            throw new Error(health?.error || `Vector store (${health?.provider || dialect || 'vector'}) health check failed.`);
+          }
+          return {
+            version: String(health.provider || dialect || 'vector'),
+            dbName: String(health.endpoint || 'vector-store'),
+          };
+        }
+        return { version: String(dialect || 'vector'), dbName: 'vector-store' };
+      }
+      if (dialect === 'googlesheets' || (typeof adapter?.listSheets === 'function' && typeof adapter?.config?.spreadsheetId === 'string')) {
+        const sheetId = adapter?.config?.spreadsheetId || 'Google Sheets';
+        return { version: 'googlesheets', dbName: String(sheetId) };
+      }
       const queries: Record<string, string> = {
         mssql: 'SELECT @@VERSION AS version, DB_NAME() AS dbName',
         postgres: 'SELECT version() AS version, current_database() AS "dbName"',
         mysql: 'SELECT VERSION() AS version, DATABASE() AS dbName',
         sqlite: "SELECT sqlite_version() AS version, 'main' AS dbName",
       };
-      const query = queries[adapter.dialect];
-      if (!query) throw new Error(`Health query is unsupported for ${adapter.dialect}`);
+      const query = dialect ? queries[dialect] : undefined;
+      if (!query) throw new Error(`Health query is unsupported for ${dialect || 'unknown'}`);
       const rows = await adapter.exec(query);
       return { version: String(rows[0]?.version || 'Unknown').split('\n')[0]!, dbName: rows[0]?.dbName || 'Unknown' };
     }),
@@ -258,22 +286,27 @@ export const databaseTool: Tool = {
               const columns = Object.entries(fields).map(([fieldName, fieldDef]: [string, any]) => {
                 const ts = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || '');
                 const sql = typeof fieldDef === 'string' ? '' : (fieldDef?.sql || '');
+                const hasExplicitId = Boolean(fieldDef && typeof fieldDef === 'object' && 'isId' in fieldDef);
                 return {
                   name: fieldName,
                   type: sql || ts,
                   isNullable: ts.endsWith('?'),
-                  isPrimaryKey: fieldName === 'id',
+                  isPrimaryKey: hasExplicitId ? Boolean(fieldDef.isId) : fieldName === 'id',
                   maxLength: undefined as number | undefined,
                   defaultValue: undefined as string | undefined,
                 };
               });
+              const pkColumns = columns.filter((c) => c.isPrimaryKey).map((c) => c.name);
+              const tableName = tblParsed.table || parsed.table;
               return {
                 action: 'describe' as const,
-                tableName: tblParsed.table || parsed.table,
+                tableName,
                 schema: input.schema ?? tblParsed.schema ?? safeSchema,
                 source: 'schema' as const,
                 columns,
-                indexes: [{ name: 'PK_id', columns: ['id'], isUnique: true, isPrimary: true }],
+                indexes: pkColumns.length
+                  ? [{ name: `PK_${tableName}`, columns: pkColumns, isUnique: true, isPrimary: true }]
+                  : [],
               };
             }
           }
