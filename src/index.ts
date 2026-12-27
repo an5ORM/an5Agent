@@ -168,6 +168,11 @@ export class An5Agent {
       toolCalls.push({ tool: 'database', input: { action: 'health' }, output });
     }
 
+    if ((q.includes('collection') || q.includes('collections')) && (q.includes('list') || q.includes('show'))) {
+      const output = await this.executeTool('database', { action: 'list_collections', connectionString: toolContext?.connectionString }, toolContext);
+      toolCalls.push({ tool: 'database', input: { action: 'list_collections' }, output });
+    }
+
     // Code generation tools
     if (isClientCodeRequest(userQuestion)) {
       const lang = detectClientLanguage(userQuestion) ?? 'typescript';
@@ -358,6 +363,17 @@ function formatToolOutput(toolName: string, output: any): string {
       if (output.action === 'health') {
         if (!output.connected) return `❌ Connection failed: ${output.error}`;
         return `✅ Connected to **${output.databaseName}**\n- Server: ${output.serverVersion}\n- Latency: ${output.latencyMs}ms`;
+      }
+      if (output.action === 'vector_search') {
+        if (!output.success) return `❌ Vector search failed: ${output.error}`;
+        const rows = output.rows ?? [];
+        return `✅ Vector search (${output.provider || 'vector'}) returned ${output.rowCount} hits in ${output.executionTimeMs}ms\n\`\`\`json\n${JSON.stringify(rows, null, 2)}\n\`\`\``;
+      }
+      if (output.action === 'list_collections') {
+        if (!output.success) return `❌ Failed to list collections: ${output.error}`;
+        const collections = output.collections ?? [];
+        if (collections.length === 0) return `No vector collections found (${output.provider || 'unknown'}).`;
+        return `✅ Vector collections (${output.provider || 'vector'}):\n${collections.map((c: string) => `  - \`${c}\``).join('\n')}`;
       }
       break;
     }

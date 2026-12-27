@@ -12,10 +12,27 @@ export interface TableIndexInfo {
   isPrimary: boolean;
 }
 
+export interface VectorSearchParams {
+  tableName: string;
+  vector?: number[] | undefined;
+  text?: string | undefined;
+  take?: number | undefined;
+  collection?: string | undefined;
+  namespace?: string | undefined;
+  vectorField?: string | undefined;
+  distanceMetric?: 'cosine' | 'euclidean' | 'dot' | undefined;
+  alpha?: number | undefined;
+  rrfK?: number | undefined;
+  rerank?: boolean | undefined;
+  includeText?: boolean | undefined;
+}
+
 export interface DatabaseAdapter {
   exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]>;
   describe?(table: string, schema?: string): Promise<any[]>;
   describeIndexes?(table: string, schema?: string): Promise<TableIndexInfo[]>;
+  vectorSearch?(params: VectorSearchParams): Promise<{ rows: Record<string, unknown>[]; provider: string; vectorOnly: boolean }>;
+  listCollections?(): Promise<{ collections: string[]; provider: string; vectorOnly: boolean }>;
   version(): Promise<{ version: string; dbName: string }>;
 }
 
@@ -117,6 +134,162 @@ function groupIndexRows(rows: any[]): TableIndexInfo[] {
   return Array.from(grouped.values());
 }
 
+function sanitizeConnectionError(err: unknown): string {
+  if (!err) return 'Unknown error';
+  const message = typeof err === 'object' && err !== null && 'message' in err && typeof (err as any).message === 'string'
+    ? (err as any).message
+    : String(err);
+  return message
+    .replace(/(:\/\/[^@/]*:)[^@]*@/g, '$1••••••••@')
+    .replace(/((?:password|pwd|privateKey|apiKey|token|accessToken|refreshToken)=)[^;&\s]*/gi, '$1••••••••');
+}
+
+function safeVectorIdent(name: string, allowLeadingDigit = false): string {
+  const parts = name.split('.').map((p) => p.trim()).filter(Boolean);
+  const re = allowLeadingDigit ? /^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/ : /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
+  if (!parts.length || parts.some((p) => !re.test(p))) {
+    throw new Error(`Invalid table or collection name "${name}".`);
+  }
+  return parts.join('.');
+}
+
+function isVectorOnlyAdapter(adapter: any): boolean {
+  // An5Adapter uses a Proxy that returns a TableClient for unknown property names,
+  // so vector-only detection must require strict boolean equality.
+  return adapter?.vectorStoreOnly === true || adapter?.nbaseOnly === true;
+}
+
+function buildAgentVectorSearchArgs(
+  input: Omit<VectorSearchParams, 'tableName'>,
+  vectorOnly: boolean,
+  table: string,
+): Record<string, unknown> {
+  let vector: number[] | undefined;
+  if (input.vector !== undefined) {
+    if (!Array.isArray(input.vector)) {
+      throw new Error('The vector option must be an array of finite numbers.');
+    }
+    if (input.vector.length > 0) {
+      if (input.vector.length > 16384) {
+        throw new Error('The vector option must not exceed 16384 dimensions.');
+      }
+      vector = input.vector.map((v) => {
+        if (typeof v !== 'number' || !Number.isFinite(v)) {
+          throw new Error('Each vector element must be a finite number.');
+        }
+        return v;
+      });
+    }
+  }
+
+  let text: string | undefined;
+  if (input.text !== undefined) {
+    if (typeof input.text !== 'string') {
+      throw new Error('The text option must be a string.');
+    }
+    const trimmed = input.text.trim();
+    if (trimmed) text = trimmed;
+  }
+
+  if (!vector && !text) {
+    throw new Error('Vector search requires a non-empty vector or text query.');
+  }
+
+  let take = 10;
+  if (input.take !== undefined) {
+    if (typeof input.take !== 'number' || !Number.isSafeInteger(input.take) || input.take < 1 || input.take > 50) {
+      throw new Error('The take option must be an integer between 1 and 50.');
+    }
+    take = input.take;
+  }
+
+  const args: Record<string, unknown> = { take };
+  if (vector) args.vector = vector;
+  if (text !== undefined) args.text = text;
+
+  if (input.collection !== undefined) {
+    if (typeof input.collection !== 'string' || !input.collection.trim()) {
+      throw new Error('The collection option must be a non-empty string.');
+    }
+    args.collection = safeVectorIdent(input.collection.trim(), true);
+  } else if (vectorOnly) {
+    args.collection = table;
+  }
+
+  if (input.namespace !== undefined) {
+    if (typeof input.namespace !== 'string' || !input.namespace.trim()) {
+      throw new Error('The namespace option must be a non-empty string.');
+    }
+    args.namespace = safeVectorIdent(input.namespace.trim(), true);
+  }
+
+  if (input.vectorField !== undefined) {
+    if (typeof input.vectorField !== 'string' || !input.vectorField.trim()) {
+      throw new Error('The vectorField option must be a non-empty string.');
+    }
+    args.vectorField = safeVectorIdent(input.vectorField.trim(), false);
+  }
+
+  if (input.distanceMetric !== undefined) {
+    if (input.distanceMetric !== 'cosine' && input.distanceMetric !== 'euclidean' && input.distanceMetric !== 'dot') {
+      throw new Error('The distanceMetric option must be one of: cosine, euclidean, dot.');
+    }
+    args.distanceMetric = input.distanceMetric;
+  }
+
+  if (input.alpha !== undefined) {
+    if (typeof input.alpha !== 'number' || !Number.isFinite(input.alpha) || input.alpha < 0 || input.alpha > 1) {
+      throw new Error('The alpha option must be a finite number between 0 and 1.');
+    }
+    args.alpha = input.alpha;
+  }
+
+  if (input.rrfK !== undefined) {
+    if (typeof input.rrfK !== 'number' || !Number.isSafeInteger(input.rrfK) || input.rrfK < 1) {
+      throw new Error('The rrfK option must be a positive integer.');
+    }
+    args.rrfK = input.rrfK;
+  }
+
+  if (input.rerank !== undefined) {
+    if (typeof input.rerank !== 'boolean') {
+      throw new Error('The rerank option must be a boolean.');
+    }
+    args.rerank = input.rerank;
+  }
+
+  if (input.includeText !== undefined) {
+    if (typeof input.includeText !== 'boolean') {
+      throw new Error('The includeText option must be a boolean.');
+    }
+    args.includeText = input.includeText;
+  }
+
+  return args;
+}
+
+async function listAdapterVectorCollections(adapter: any): Promise<{ collections: string[]; provider: string; vectorOnly: boolean }> {
+  const vectorOnly = isVectorOnlyAdapter(adapter);
+  const nbase = typeof adapter?.nbaseClient === 'function' ? adapter.nbaseClient() : null;
+  if (nbase?.client && typeof nbase.client.listCollections === 'function') {
+    const res = await nbase.client.listCollections();
+    const rawList = Array.isArray(res) ? res : Array.isArray(res?.collections) ? res.collections : [];
+    const names = rawList.map((c: any) => (typeof c === 'string' ? c : c?.name || '')).filter(Boolean);
+    if (names.length > 0) {
+      return { collections: names, provider: 'nbase', vectorOnly };
+    }
+    const configured = typeof nbase.config?.collection === 'string' ? nbase.config.collection.trim() : '';
+    return { collections: configured ? [configured] : [], provider: 'nbase', vectorOnly };
+  }
+  const store = typeof adapter?.vectorStore === 'function' ? adapter.vectorStore() : null;
+  if (store) {
+    const candidate = store.collection || store.className || store.namespace || '';
+    const collections = typeof candidate === 'string' && candidate.trim() ? [candidate.trim()] : [];
+    return { collections, provider: String(store.provider || adapter?.dialect || 'vector'), vectorOnly };
+  }
+  return { collections: [], provider: String(adapter?.dialect || 'unknown'), vectorOnly };
+}
+
 function createAdapter(connectionString: string): DatabaseAdapter {
   const { createAn5Adapter } = require('@an5/adapters');
   // Each operation owns its connection, including cleanup after failed queries.
@@ -173,16 +346,42 @@ function createAdapter(connectionString: string): DatabaseAdapter {
       const rows = await adapter.exec(query);
       return { version: String(rows[0]?.version || 'Unknown').split('\n')[0]!, dbName: rows[0]?.dbName || 'Unknown' };
     }),
+    vectorSearch: (params) => run(async adapter => {
+      const vectorOnly = isVectorOnlyAdapter(adapter);
+      const table = safeVectorIdent(String(params.tableName || '').trim(), vectorOnly);
+      const args = buildAgentVectorSearchArgs(params, vectorOnly, table);
+      const rows = await adapter.table(table).vectorSearch(args);
+      const nbase = typeof adapter?.nbaseClient === 'function' ? adapter.nbaseClient() : null;
+      const store = typeof adapter?.vectorStore === 'function' ? adapter.vectorStore() : null;
+      const provider = String(nbase ? 'nbase' : store?.provider || adapter?.dialect || 'unknown');
+      return {
+        rows: Array.isArray(rows) ? rows : [],
+        provider,
+        vectorOnly,
+      };
+    }),
+    listCollections: () => run(async adapter => listAdapterVectorCollections(adapter)),
   };
 }
 
 const databaseInputSchema = z.object({
-  action: z.enum(['execute', 'describe', 'health']).describe('Action to perform'),
+  action: z.enum(['execute', 'describe', 'health', 'vector_search', 'list_collections']).describe('Action to perform'),
   sql: z.string().optional().describe('SQL query (for execute)'),
-  tableName: z.string().optional().describe('Table name (for describe)'),
+  tableName: z.string().optional().describe('Table or collection name (for describe, vector_search)'),
   schema: z.string().optional().describe('Database schema (for describe)'),
   connectionString: z.string().optional().describe('Database connection string'),
   params: z.record(z.string(), z.unknown()).optional().describe('Query parameters (for execute)'),
+  vector: z.array(z.number()).optional().describe('Dense query vector (for vector_search)'),
+  text: z.string().optional().describe('Text query for NBase BM25 or hybrid search (for vector_search)'),
+  take: z.number().optional().describe('Maximum vector search hits to return, 1-50 (for vector_search)'),
+  collection: z.string().optional().describe('Target external vector collection override (for vector_search)'),
+  namespace: z.string().optional().describe('Target vector namespace override (for vector_search)'),
+  vectorField: z.string().optional().describe('Vector column/field name, default embedding (for vector_search)'),
+  distanceMetric: z.enum(['cosine', 'euclidean', 'dot']).optional().describe('Vector distance metric (for vector_search)'),
+  alpha: z.number().optional().describe('Hybrid dense-vs-BM25 fusion weight between 0 and 1 (for vector_search)'),
+  rrfK: z.number().optional().describe('Reciprocal Rank Fusion k parameter (for vector_search)'),
+  rerank: z.boolean().optional().describe('Enable provider reranking when supported (for vector_search)'),
+  includeText: z.boolean().optional().describe('Include stored text payload in vector search hits (for vector_search)'),
 });
 
 const databaseOutputSchema = z.discriminatedUnion('action', [
@@ -219,12 +418,34 @@ const databaseOutputSchema = z.discriminatedUnion('action', [
     latencyMs: z.number().optional(),
     error: z.string().optional(),
   }),
+  z.object({
+    action: z.literal('vector_search'),
+    success: z.boolean(),
+    adapter: z.string().optional(),
+    provider: z.string().optional(),
+    vectorOnly: z.boolean().optional(),
+    rows: z.array(z.record(z.string(), z.unknown())).optional(),
+    rowCount: z.number().optional(),
+    executionTimeMs: z.number().optional(),
+    error: z.string().optional(),
+  }),
+  z.object({
+    action: z.literal('list_collections'),
+    success: z.boolean(),
+    adapter: z.string().optional(),
+    provider: z.string().optional(),
+    vectorOnly: z.boolean().optional(),
+    collections: z.array(z.string()).optional(),
+    collectionCount: z.number().optional(),
+    executionTimeMs: z.number().optional(),
+    error: z.string().optional(),
+  }),
 ]);
 
 export const databaseTool: Tool = {
   name: 'database',
   description:
-    'Database operations. Actions: execute (run read-only SELECT or WITH ... SELECT query), describe (table structure), health (connection check).',
+    'Database operations. Actions: execute (run read-only SELECT or WITH ... SELECT query), describe (table structure), health (connection check), vector_search (dense similarity, NBase BM25 text, and hybrid search), list_collections (discover configured vector store collections).',
   inputSchema: databaseInputSchema,
   outputSchema: databaseOutputSchema,
   async execute(input: z.infer<typeof databaseInputSchema>, context) {
@@ -396,7 +617,73 @@ export const databaseTool: Tool = {
           const elapsed = Date.now() - start;
           return { action: 'health' as const, connected: true, adapter: 'an5Adapters', serverVersion: info.version, databaseName: info.dbName, latencyMs: elapsed };
         } catch (err: any) {
-          return { action: 'health' as const, connected: false, error: err.message || 'Connection failed' };
+          return { action: 'health' as const, connected: false, error: sanitizeConnectionError(err) || 'Connection failed' };
+        }
+      }
+      case 'vector_search': {
+        if (!connectionString) {
+          return { action: 'vector_search' as const, success: false, error: 'No connection string provided.' };
+        }
+        const rawTable = String(input.tableName || '').trim();
+        if (!rawTable) {
+          return { action: 'vector_search' as const, success: false, error: 'Table or collection name (tableName) is required.' };
+        }
+        try {
+          // Validate vector/text/option inputs before opening a connection.
+          safeVectorIdent(rawTable, true);
+          buildAgentVectorSearchArgs(input, false, rawTable);
+          const adapter = createAdapter(connectionString);
+          const start = Date.now();
+          const result = await adapter.vectorSearch!({
+            tableName: rawTable,
+            vector: input.vector,
+            text: input.text,
+            take: input.take,
+            collection: input.collection,
+            namespace: input.namespace,
+            vectorField: input.vectorField,
+            distanceMetric: input.distanceMetric,
+            alpha: input.alpha,
+            rrfK: input.rrfK,
+            rerank: input.rerank,
+            includeText: input.includeText,
+          });
+          const elapsed = Date.now() - start;
+          return {
+            action: 'vector_search' as const,
+            success: true,
+            adapter: 'an5Adapters',
+            provider: result.provider,
+            vectorOnly: result.vectorOnly,
+            rows: result.rows,
+            rowCount: result.rows.length,
+            executionTimeMs: elapsed,
+          };
+        } catch (err: any) {
+          return { action: 'vector_search' as const, success: false, error: sanitizeConnectionError(err) || 'Vector search failed' };
+        }
+      }
+      case 'list_collections': {
+        if (!connectionString) {
+          return { action: 'list_collections' as const, success: false, error: 'No connection string provided.' };
+        }
+        try {
+          const adapter = createAdapter(connectionString);
+          const start = Date.now();
+          const result = await adapter.listCollections!();
+          const elapsed = Date.now() - start;
+          return {
+            action: 'list_collections' as const,
+            success: true,
+            adapter: 'an5Adapters',
+            provider: result.provider,
+            vectorOnly: result.vectorOnly,
+            collections: result.collections,
+            collectionCount: result.collections.length,
+            executionTimeMs: elapsed,
+          };
+        } catch (err: any) {
+          return { action: 'list_collections' as const, success: false, error: sanitizeConnectionError(err) || 'Failed to list collections' };
         }
       }
     }

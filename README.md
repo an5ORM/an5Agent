@@ -6,7 +6,7 @@ AI agent library for AN5 ORM. Provides 8 consolidated tools for schema explorati
 
 - **Schema tools** — List models, describe tables, explore relations
 - **Query tools** — Generate, explain, and validate SQL queries across MSSQL, PostgreSQL, MySQL, and SQLite (with automatic dialect detection from `connectionString` and schema-grounded tables/joins)
-- **Database tools** — Execute read-only queries, health checks, and table + index inspection with `.an5` schema fallback
+- **Database tools** — Execute read-only queries, health checks, table + index inspection with `.an5` schema fallback, dense/BM25/hybrid `vector_search`, and `list_collections`
 - **Codegen tools** — Generate client code across all 8 languages (`typescript`, `python`, `dotnet`, `golang`, `rust`, `java`, `kotlin`, `swift`), analyze schema health
 - **RAG pipeline** — Semantic search over schema and query samples
 
@@ -56,7 +56,7 @@ const sql = await agent.executeTool('query', {
 |------|---------|-------------|
 | `schema` | `list`, `describe`, `relations` | Explore models, fields, and relationships |
 | `query` | `generate`, `explain`, `validate` | Work with SQL from natural language or existing queries |
-| `database` | `execute`, `describe`, `health` | Run safe database operations and inspect tables |
+| `database` | `execute`, `describe`, `health`, `vector_search`, `list_collections` | Run safe database operations, inspect tables, and run vector searches |
 | `generateClientCode` | n/a | Generate TypeScript/Python/.NET/Go/Rust/Java/Kotlin/Swift code via the `@an5/orm` generator |
 | `generateCode` | n/a | Prepare or generate request-specific application code from `.an5` schemas across 8 languages |
 | `analyzeSchema` | n/a | Find schema design issues |

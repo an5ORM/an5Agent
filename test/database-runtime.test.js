@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { createAn5Adapter } = require('@an5/adapters');
+const { createAgent } = require('../dist/index');
 const { databaseTool } = require('../dist/tools/database-tools');
 const { describeColumns, parseTableReference } = require('../dist/tools/describe-table');
 
@@ -183,5 +185,186 @@ test('database(health) checks external vector stores and metadata parser preserv
     assert.deepEqual(described.indexes, [{ name: 'PK_counters', columns: ['seq'], isUnique: true, isPrimary: true }]);
   } finally {
     fs.rmSync(metaDir, { recursive: true, force: true });
+  }
+});
+
+test('database(vector_search) and database(list_collections) validate inputs and query SQLite + NBase', async () => {
+  // 1. Validation before connecting
+  assert.equal((await databaseTool.execute({ action: 'list_collections' })).success, false);
+  assert.equal((await databaseTool.execute({ action: 'vector_search', tableName: 'docs', vector: [1, 0] })).success, false);
+
+  const cs = 'nbase://127.0.0.1:1307/docs';
+  const missingTable = await databaseTool.execute({ action: 'vector_search', vector: [1, 0], connectionString: cs });
+  assert.equal(missingTable.success, false);
+  assert.match(missingTable.error, /tableName/i);
+
+  const missingQuery = await databaseTool.execute({ action: 'vector_search', tableName: 'docs', vector: [], connectionString: cs });
+  assert.equal(missingQuery.success, false);
+  assert.match(missingQuery.error, /vector or text/i);
+
+  const badTake = await databaseTool.execute({ action: 'vector_search', tableName: 'docs', vector: [1, 0], take: 51, connectionString: cs });
+  assert.equal(badTake.success, false);
+  assert.match(badTake.error, /between 1 and 50/i);
+
+  const badAlpha = await databaseTool.execute({ action: 'vector_search', tableName: 'docs', text: 'auth', alpha: 1.5, connectionString: cs });
+  assert.equal(badAlpha.success, false);
+  assert.match(badAlpha.error, /alpha/i);
+
+  const badIdent = await databaseTool.execute({ action: 'vector_search', tableName: 'docs; DROP TABLE users', vector: [1, 0], connectionString: cs });
+  assert.equal(badIdent.success, false);
+  assert.match(badIdent.error, /Invalid table or collection name/i);
+
+  // 2. Real local SQLite vector similarity + list_collections
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'an5-agent-vec-sqlite-'));
+  const dbPath = path.join(dir, 'vectors.db');
+  const sqliteCs = `sqlite://${dbPath}`;
+  const sqliteAdapter = createAn5Adapter({ connectionString: sqliteCs });
+  try {
+    await sqliteAdapter.$connect();
+    await sqliteAdapter.exec('CREATE TABLE embeddings (id TEXT PRIMARY KEY, title TEXT, embedding TEXT)');
+    await sqliteAdapter.exec('INSERT INTO embeddings (id, title, embedding) VALUES (@p_0, @p_1, @p_2)', {
+      p_0: 'd1', p_1: 'Exact Match', p_2: JSON.stringify([1, 0, 0]),
+    });
+    await sqliteAdapter.exec('INSERT INTO embeddings (id, title, embedding) VALUES (@p_0, @p_1, @p_2)', {
+      p_0: 'd2', p_1: 'Orthogonal', p_2: JSON.stringify([0, 1, 0]),
+    });
+    await sqliteAdapter.$disconnect();
+
+    const sqliteCollections = await databaseTool.execute({ action: 'list_collections', connectionString: sqliteCs });
+    assert.equal(sqliteCollections.success, true, sqliteCollections.error);
+    assert.deepEqual(sqliteCollections.collections, []);
+    assert.equal(sqliteCollections.vectorOnly, false);
+
+    const sqliteSearch = await databaseTool.execute({
+      action: 'vector_search',
+      tableName: 'embeddings',
+      vector: [1, 0, 0],
+      take: 2,
+      distanceMetric: 'cosine',
+      connectionString: sqliteCs,
+    });
+    assert.equal(sqliteSearch.success, true, sqliteSearch.error);
+    assert.equal(sqliteSearch.provider, 'sqlite');
+    assert.equal(sqliteSearch.vectorOnly, false);
+    assert.equal(sqliteSearch.rowCount, 2);
+    assert.equal(sqliteSearch.rows[0].id, 'd1');
+    assert.ok(sqliteSearch.rows[0].distance <= sqliteSearch.rows[1].distance);
+  } finally {
+    await sqliteAdapter.$disconnect().catch(() => undefined);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. Mocked NBase collections discovery, BM25 text, hybrid search, and An5Agent routing
+  const calls = [];
+  const originalFetch = global.fetch;
+  try {
+    global.fetch = async (url, init = {}) => {
+      const target = String(url);
+      const method = String(init.method || 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url: target, method, body });
+
+      if (target.endsWith('/api/collections') && method === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          async text() { return JSON.stringify({ collections: [{ name: 'docs' }, { name: 'kb_v2' }] }); },
+        };
+      }
+      if (target.includes('/api/collections/kb_v2/search/hybrid') && method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          async text() {
+            return JSON.stringify({
+              results: [{ id: 'doc:42', distance: 0.04, text: 'Hybrid auth snippet', metadata: { title: 'OAuth Guide' } }],
+            });
+          },
+        };
+      }
+      if (target.includes('/api/collections/docs/search/hybrid') && method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          async text() {
+            return JSON.stringify({
+              results: [{ id: 'doc:7', distance: 0.19, text: 'BM25 match', metadata: { title: 'BM25 Notes' } }],
+            });
+          },
+        };
+      }
+      if (target.includes('bad-secret-host')) {
+        throw new Error('Request failed for nbase://alice:topsecret@bad-secret-host:1307/docs');
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        async text() { return JSON.stringify({ status: 'ok', results: [] }); },
+      };
+    };
+
+    const listed = await databaseTool.execute({ action: 'list_collections', connectionString: 'nbase://127.0.0.1:1307/docs' });
+    assert.equal(listed.success, true, listed.error);
+    assert.equal(listed.provider, 'nbase');
+    assert.equal(listed.vectorOnly, true);
+    assert.deepEqual(listed.collections, ['docs', 'kb_v2']);
+    assert.equal(listed.collectionCount, 2);
+
+    const bm25 = await databaseTool.execute({
+      action: 'vector_search',
+      tableName: 'docs',
+      text: 'oauth refresh token',
+      take: 3,
+      includeText: true,
+      connectionString: 'nbase://127.0.0.1:1307/docs',
+    });
+    assert.equal(bm25.success, true, bm25.error);
+    assert.equal(bm25.provider, 'nbase');
+    assert.equal(bm25.vectorOnly, true);
+    assert.equal(bm25.rowCount, 1);
+    assert.equal(bm25.rows[0].title, 'BM25 Notes');
+
+    const hybrid = await databaseTool.execute({
+      action: 'vector_search',
+      tableName: 'docs',
+      collection: 'kb_v2',
+      vector: [0.9, 0.1],
+      text: 'oauth guide',
+      take: 4,
+      alpha: 0.65,
+      rrfK: 60,
+      rerank: true,
+      includeText: true,
+      connectionString: 'nbase://127.0.0.1:1307/docs',
+    });
+    assert.equal(hybrid.success, true, hybrid.error);
+    assert.equal(hybrid.rows[0].id, 'doc:42');
+    const hybridCall = calls.find((c) => c.url.includes('/api/collections/kb_v2/search/hybrid'));
+    assert.ok(hybridCall, 'hybrid query should call NBase scoped hybrid search endpoint');
+    assert.equal(hybridCall.body.text, 'oauth guide');
+    assert.equal(hybridCall.body.alpha, 0.65);
+    assert.equal(hybridCall.body.rrf_k ?? hybridCall.body.rrfK, 60);
+
+    const agent = createAgent();
+    const listResp = await agent.process({
+      userQuestion: 'List vector collections',
+      toolContext: { connectionString: 'nbase://127.0.0.1:1307/docs' },
+    });
+    assert.match(listResp.answer, /kb_v2/);
+    assert.equal(listResp.toolCalls[0].tool, 'database');
+    assert.equal(listResp.toolCalls[0].input.action, 'list_collections');
+
+    const errResp = await databaseTool.execute({
+      action: 'list_collections',
+      connectionString: 'nbase://alice:topsecret@bad-secret-host:1307/docs',
+    });
+    assert.equal(errResp.success, false);
+    assert.equal(errResp.error.includes('topsecret'), false);
+  } finally {
+    global.fetch = originalFetch;
   }
 });

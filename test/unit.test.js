@@ -102,7 +102,7 @@ test('database-tools.ts exports databaseTool', () => {
   const content = fs.readFileSync(path.join(__dirname, '..', 'src', 'tools', 'database-tools.ts'), 'utf8');
   assertIncludes(content, 'export const databaseTool');
   assertIncludes(content, "name: 'database'");
-  assertIncludes(content, "['execute', 'describe', 'health']");
+  assertIncludes(content, "['execute', 'describe', 'health', 'vector_search', 'list_collections']");
 });
 
 // ─── Codegen Tools ───────────────────────────────────────────────────────────
