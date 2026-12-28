@@ -490,7 +490,7 @@ export const databaseTool: Tool = {
             executionTimeMs: elapsed,
           };
         } catch (err: any) {
-          return { action: 'execute' as const, success: false, error: err.message || 'Unknown database error' };
+          return { action: 'execute' as const, success: false, error: sanitizeConnectionError(err) || 'Unknown database error' };
         }
       }
       case 'describe': {
@@ -617,7 +617,7 @@ export const databaseTool: Tool = {
             schema: safeSchema,
             source: 'database' as const,
             columns: [],
-            error: err.message || 'Failed to describe table',
+            error: sanitizeConnectionError(err) || 'Failed to describe table',
           };
         }
       }

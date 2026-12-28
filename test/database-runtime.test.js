@@ -411,3 +411,50 @@ test('database(vector_search) and database(list_collections) validate inputs and
     global.fetch = originalExternalFetch;
   }
 });
+
+test('database(execute) and database(describe) sanitize credentials in errors', async () => {
+  const adaptersPath = require.resolve('@an5/adapters');
+  const originalModule = require.cache[adaptersPath];
+  const secretError = new Error('Connection failed for postgres://alice:supersecret@db.internal:5432/app?password=inlinepass&apiKey=secretkey');
+
+  try {
+    require.cache[adaptersPath] = {
+      id: adaptersPath,
+      filename: adaptersPath,
+      loaded: true,
+      exports: {
+        createAn5Adapter: () => ({
+          dialect: 'postgres',
+          async $connect() { throw secretError; },
+          async $disconnect() {},
+          async exec() { throw secretError; },
+        }),
+      },
+    };
+
+    const execResult = await databaseTool.execute({
+      action: 'execute',
+      connectionString: 'postgres://alice:supersecret@db.internal:5432/app',
+      sql: 'SELECT 1 AS ok',
+    });
+    assert.equal(execResult.success, false);
+    assert.equal(execResult.error.includes('supersecret'), false);
+    assert.equal(execResult.error.includes('inlinepass'), false);
+    assert.equal(execResult.error.includes('secretkey'), false);
+    assert.match(execResult.error, /••••••••/);
+
+    const describeResult = await databaseTool.execute({
+      action: 'describe',
+      connectionString: 'postgres://alice:supersecret@db.internal:5432/app',
+      tableName: 'nonexistent_sanitized_table',
+    });
+    assert.deepEqual(describeResult.columns, []);
+    assert.equal(describeResult.error.includes('supersecret'), false);
+    assert.equal(describeResult.error.includes('inlinepass'), false);
+    assert.equal(describeResult.error.includes('secretkey'), false);
+    assert.match(describeResult.error, /••••••••/);
+  } finally {
+    if (originalModule) require.cache[adaptersPath] = originalModule;
+    else delete require.cache[adaptersPath];
+  }
+});
