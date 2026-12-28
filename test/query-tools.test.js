@@ -224,6 +224,30 @@ test('query(validate) catches SQL injection, stacked statements, unbalanced synt
   assert.equal(pgWithTop.isValid, true);
   assert.ok(pgWithTop.warnings.some((w) => w.includes('WITH (NOLOCK)')));
   assert.ok(pgWithTop.warnings.some((w) => w.includes('SELECT TOP')));
+
+  const dollarQuoted = await queryTool.execute({
+    action: 'validate',
+    dialect: 'postgres',
+    sql: "SELECT $tag$it's; fine $$ nested$tag$ AS note FROM \"users\"",
+  });
+  assert.equal(dollarQuoted.isValid, true);
+  assert.deepEqual(dollarQuoted.errors, []);
+
+  const dollarUnclosed = await queryTool.execute({
+    action: 'validate',
+    dialect: 'postgres',
+    sql: 'SELECT $$unterminated FROM "users"',
+  });
+  assert.equal(dollarUnclosed.isValid, false);
+  assert.ok(dollarUnclosed.errors.some((e) => /Unbalanced SQL quote/i.test(e)));
+
+  const dollarExplain = await queryTool.execute({
+    action: 'explain',
+    dialect: 'postgres',
+    sql: 'SELECT $$JOIN fake_table$$ AS txt FROM "users"',
+  });
+  assert.deepEqual(dollarExplain.tables, ['users']);
+  assert.equal(dollarExplain.estimatedComplexity, 'simple');
 });
 
 test('An5Agent.process routes all 8 languages and forwards SQL dialect context', async () => {
