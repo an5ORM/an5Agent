@@ -80,17 +80,20 @@ async function describeTableIndexes(adapter: any, rawTable: string, explicitSche
     }
 
     if (adapter.dialect === 'postgres') {
-      const targetSchema = schema || 'public';
+      const schemaFilter = schema ? '@p_1' : 'current_schema()';
       const rows = await adapter.exec(
         `SELECT i.relname AS index_name, ix.indisunique AS is_unique, ix.indisprimary AS is_primary_key, a.attname AS column_name
          FROM pg_class t
          JOIN pg_namespace n ON n.oid = t.relnamespace
          JOIN pg_index ix ON ix.indrelid = t.oid
          JOIN pg_class i ON i.oid = ix.indexrelid
-         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
-         WHERE t.relname = @p_0 AND n.nspname = @p_1
-         ORDER BY i.relname, array_position(ix.indkey, a.attnum)`,
-        { p_0: table, p_1: targetSchema },
+         JOIN LATERAL unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+           ON k.attnum > 0
+           AND (ix.indnkeyatts <= 0 OR k.ord <= ix.indnkeyatts)
+         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+         WHERE t.relname = @p_0 AND n.nspname = ${schemaFilter} AND ix.indisvalid
+         ORDER BY i.relname, k.ord`,
+        { p_0: table, ...(schema ? { p_1: schema } : {}) },
       );
       return groupIndexRows(rows);
     }
@@ -140,8 +143,9 @@ function sanitizeConnectionError(err: unknown): string {
     ? (err as any).message
     : String(err);
   return message
-    .replace(/(:\/\/[^@/]*:)[^@]*@/g, '$1••••••••@')
-    .replace(/((?:password|pwd|privateKey|apiKey|token|accessToken|refreshToken)=)[^;&\s]*/gi, '$1••••••••');
+    .replace(/(:\/\/[^@/\s]*:)[^\s/]*@/g, '$1••••••••@')
+    .replace(/((?:password|pwd|privateKey|apiKey|token|accessToken|refreshToken|clientSecret|authToken|secret)=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;&\s]*)/gi, '$1••••••••')
+    .replace(/(Bearer\s+)\S+/gi, '$1••••••••');
 }
 
 function safeVectorIdent(name: string, allowLeadingDigit = false): string {

@@ -458,3 +458,87 @@ test('database(execute) and database(describe) sanitize credentials in errors', 
     else delete require.cache[adaptersPath];
   }
 });
+
+test('describeColumns, describeTableIndexes, and error redaction handle PG search_path, escaped quotes, @ passwords, and Bearer tokens', async () => {
+  assert.deepEqual(parseTableReference('"my.schema"."my""table"'), { table: 'my"table', schema: 'my.schema' });
+  assert.deepEqual(parseTableReference('[sales].[orders]]v2]'), { table: 'orders]v2', schema: 'sales' });
+
+  const captured = [];
+  const pgStub = {
+    dialect: 'postgres',
+    async exec(sql, params) {
+      captured.push({ sql, params });
+      return [{ name: 'id', type: 'integer', nullable: 'NO', primary_key: 1 }];
+    },
+  };
+  await describeColumns(pgStub, 'widgets');
+  assert.deepEqual(captured[0].params, { p_0: 'widgets' });
+  assert.match(captured[0].sql, /c\.TABLE_SCHEMA = current_schema\(\)/);
+
+  const adaptersPath = require.resolve('@an5/adapters');
+  const originalModule = require.cache[adaptersPath];
+  const indexQueries = [];
+  require.cache[adaptersPath] = {
+    id: adaptersPath,
+    filename: adaptersPath,
+    loaded: true,
+    exports: {
+      createAn5Adapter({ connectionString }) {
+        return {
+          dialect: 'postgres',
+          async $connect() {},
+          async $disconnect() {},
+          async exec(sql, params) {
+            if (String(connectionString).includes('fail-secret')) {
+              throw new Error(
+                'Auth failed postgres://admin:p@ss@s3cr3t@db.internal:5432/app;Password="q secret;1";clientSecret=cs123;Authorization: Bearer tok_xyz_999',
+              );
+            }
+            indexQueries.push({ sql, params });
+            if (sql.includes('INFORMATION_SCHEMA.COLUMNS')) {
+              return [{ name: 'id', type: 'integer', nullable: 'NO', primary_key: 1 }];
+            }
+            if (sql.includes('pg_index')) {
+              return [{ index_name: 'ix_widgets_code', is_unique: false, is_primary_key: false, column_name: 'code' }];
+            }
+            return [];
+          },
+        };
+      },
+    },
+  };
+
+  try {
+    const descOk = await databaseTool.execute({
+      action: 'describe',
+      connectionString: 'postgres://ok@localhost:5432/app',
+      tableName: 'widgets',
+    });
+    assert.equal(descOk.source, 'database');
+    assert.equal(descOk.indexes[0].name, 'ix_widgets_code');
+    const idxCall = indexQueries.find((q) => q.sql.includes('pg_index'));
+    assert.ok(idxCall);
+    assert.match(idxCall.sql, /n\.nspname = current_schema\(\)/);
+    assert.match(idxCall.sql, /ix\.indisvalid/);
+    assert.match(idxCall.sql, /k\.ord <= ix\.indnkeyatts/);
+
+    const errRes = await databaseTool.execute({
+      action: 'execute',
+      connectionString: 'postgres://admin:fail-secret@db.internal:5432/app',
+      sql: 'SELECT 1',
+    });
+    assert.equal(errRes.success, false);
+    assert.ok(!errRes.error.includes('p@ss'));
+    assert.ok(!errRes.error.includes('s3cr3t'));
+    assert.ok(!errRes.error.includes('q secret;1'));
+    assert.ok(!errRes.error.includes('cs123'));
+    assert.ok(!errRes.error.includes('tok_xyz_999'));
+    assert.match(errRes.error, /postgres:\/\/admin:••••••••@db\.internal:5432\/app/);
+    assert.match(errRes.error, /Password=••••••••/);
+    assert.match(errRes.error, /clientSecret=••••••••/);
+    assert.match(errRes.error, /Bearer ••••••••/);
+  } finally {
+    if (originalModule) require.cache[adaptersPath] = originalModule;
+    else delete require.cache[adaptersPath];
+  }
+});

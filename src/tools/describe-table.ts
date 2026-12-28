@@ -1,11 +1,13 @@
 function stripIdentQuotes(segment: string): string {
   const trimmed = segment.trim();
-  if (
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
-    || (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    || (trimmed.startsWith('`') && trimmed.endsWith('`'))
-  ) {
-    return trimmed.slice(1, -1).trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed.slice(1, -1).replace(/\]\]/g, ']').trim();
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  if (trimmed.startsWith('`') && trimmed.endsWith('`')) {
+    return trimmed.slice(1, -1).replace(/``/g, '`').trim();
   }
   return trimmed;
 }
@@ -14,7 +16,7 @@ function stripIdentQuotes(segment: string): string {
 export function parseTableReference(rawTable: string, explicitSchema?: string): { table: string; schema?: string } {
   const trimmed = rawTable.trim();
   const segments: string[] = [];
-  const tokenPattern = /\[[^\]]+\]|"[^"]+"|`[^`]+`|[^.]+/g;
+  const tokenPattern = /\[(?:\]\]|[^\]])+\]|"(?:""|[^"])+"|`(?:``|[^`])+`|[^.]+/g;
   let match: RegExpExecArray | null;
   while ((match = tokenPattern.exec(trimmed)) !== null) {
     const clean = stripIdentQuotes(match[0]);
@@ -39,8 +41,14 @@ export async function describeColumns(adapter: any, table: string, schema?: stri
   if (!['mssql', 'postgres', 'mysql'].includes(adapter.dialect)) {
     throw new Error(`Table introspection is unsupported for ${adapter.dialect}`);
   }
-  const defaultSchema = adapter.dialect === 'postgres' ? 'public' : 'dbo';
-  const schemaFilter = adapter.dialect === 'mysql' && !parsed.schema ? 'DATABASE()' : '@p_1';
+  const defaultSchema = 'dbo';
+  const schemaFilter = !parsed.schema
+    ? adapter.dialect === 'mysql'
+      ? 'DATABASE()'
+      : adapter.dialect === 'postgres'
+        ? 'current_schema()'
+        : '@p_1'
+    : '@p_1';
   const rows = await adapter.exec(`SELECT c.COLUMN_NAME AS name, c.DATA_TYPE AS type,
     c.IS_NULLABLE AS nullable, c.CHARACTER_MAXIMUM_LENGTH AS max_length,
     c.COLUMN_DEFAULT AS default_value,
