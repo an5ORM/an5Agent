@@ -367,4 +367,47 @@ test('database(vector_search) and database(list_collections) validate inputs and
   } finally {
     global.fetch = originalFetch;
   }
+
+  // 4. External vector store collection discovery (Qdrant & Milvus)
+  const originalExternalFetch = global.fetch;
+  try {
+    global.fetch = async (url, init = {}) => {
+      const target = String(url);
+      const method = String(init.method || 'GET').toUpperCase();
+      if (target.endsWith('/collections') && method === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          async text() { return JSON.stringify({ result: { collections: [{ name: 'q_docs' }, { name: 'q_items' }] } }); },
+        };
+      }
+      if (target.endsWith('/v2/vectordb/collections/list') && method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          async text() { return JSON.stringify({ code: 0, data: ['m_vectors', 'm_notes'] }); },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-type', 'application/json']]),
+        async text() { return JSON.stringify({ status: 'ok' }); },
+      };
+    };
+
+    const qdrantListed = await databaseTool.execute({ action: 'list_collections', connectionString: 'qdrant://127.0.0.1:6333/q_docs' });
+    assert.equal(qdrantListed.success, true, qdrantListed.error);
+    assert.equal(qdrantListed.provider, 'qdrant');
+    assert.deepEqual(qdrantListed.collections, ['q_docs', 'q_items']);
+
+    const milvusListed = await databaseTool.execute({ action: 'list_collections', connectionString: 'milvus://127.0.0.1:19530/m_vectors' });
+    assert.equal(milvusListed.success, true, milvusListed.error);
+    assert.equal(milvusListed.provider, 'milvus');
+    assert.deepEqual(milvusListed.collections, ['m_vectors', 'm_notes']);
+  } finally {
+    global.fetch = originalExternalFetch;
+  }
 });

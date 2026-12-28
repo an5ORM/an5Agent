@@ -271,6 +271,16 @@ function buildAgentVectorSearchArgs(
 async function listAdapterVectorCollections(adapter: any): Promise<{ collections: string[]; provider: string; vectorOnly: boolean }> {
   const vectorOnly = isVectorOnlyAdapter(adapter);
   const nbase = typeof adapter?.nbaseClient === 'function' ? adapter.nbaseClient() : null;
+  const store = typeof adapter?.vectorStore === 'function' ? adapter.vectorStore() : null;
+  const provider = String(nbase ? 'nbase' : store?.provider || adapter?.dialect || 'unknown');
+  if (typeof adapter?.$listVectorCollections === 'function') {
+    const collections = await adapter.$listVectorCollections();
+    return {
+      collections: Array.isArray(collections) ? collections : [],
+      provider,
+      vectorOnly,
+    };
+  }
   if (nbase?.client && typeof nbase.client.listCollections === 'function') {
     const res = await nbase.client.listCollections();
     const rawList = Array.isArray(res) ? res : Array.isArray(res?.collections) ? res.collections : [];
@@ -281,13 +291,18 @@ async function listAdapterVectorCollections(adapter: any): Promise<{ collections
     const configured = typeof nbase.config?.collection === 'string' ? nbase.config.collection.trim() : '';
     return { collections: configured ? [configured] : [], provider: 'nbase', vectorOnly };
   }
-  const store = typeof adapter?.vectorStore === 'function' ? adapter.vectorStore() : null;
   if (store) {
+    if (typeof store.listCollections === 'function') {
+      const names = await store.listCollections();
+      if (Array.isArray(names) && names.length > 0) {
+        return { collections: names, provider, vectorOnly };
+      }
+    }
     const candidate = store.collection || store.className || store.namespace || '';
     const collections = typeof candidate === 'string' && candidate.trim() ? [candidate.trim()] : [];
-    return { collections, provider: String(store.provider || adapter?.dialect || 'vector'), vectorOnly };
+    return { collections, provider, vectorOnly };
   }
-  return { collections: [], provider: String(adapter?.dialect || 'unknown'), vectorOnly };
+  return { collections: [], provider, vectorOnly };
 }
 
 function createAdapter(connectionString: string): DatabaseAdapter {
