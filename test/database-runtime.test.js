@@ -727,3 +727,68 @@ test('database(describe) uses a single connection and returns PostgreSQL public 
     else delete require.cache[adaptersPath];
   }
 });
+
+test('database(describe) infers dialect default schema from connectionString on .an5 schemas and redacts ?key= secrets', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'an5-agent-schema-dialect-'));
+  const adaptersPath = require.resolve('@an5/adapters');
+  const originalModule = require.cache[adaptersPath];
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'app.an5'),
+      'model Account {\n  id TEXT @id\n  email TEXT\n  @@map("accounts")\n}\n',
+    );
+
+    const pgDescribed = await databaseTool.execute(
+      { action: 'describe', tableName: 'accounts' },
+      { schemaPath: dir, connectionString: 'postgres://u:p@localhost:5432/app' },
+    );
+    assert.equal(pgDescribed.source, 'schema');
+    assert.equal(pgDescribed.schema, 'public');
+
+    const sqliteDescribed = await databaseTool.execute(
+      { action: 'describe', tableName: 'main.accounts' },
+      { schemaPath: dir, connectionString: 'sqlite:./dev.db' },
+    );
+    assert.equal(sqliteDescribed.source, 'schema');
+    assert.equal(sqliteDescribed.schema, 'main');
+    assert.equal(sqliteDescribed.tableName, 'accounts');
+
+    require.cache[adaptersPath] = {
+      id: adaptersPath,
+      filename: adaptersPath,
+      loaded: true,
+      exports: {
+        createAn5Adapter() {
+          return {
+            config: { spreadsheetId: 'sp_err' },
+            async $connect() {},
+            async $disconnect() {},
+            async readRange() { return []; },
+            async listSheets() {
+              throw new Error('Request failed for https://sheets.googleapis.com/v4/spreadsheets?key=AIzaSecretKey123 primaryKey=id');
+            },
+          };
+        },
+      },
+    };
+    const sheetsDescribed = await databaseTool.execute({
+      action: 'describe',
+      tableName: 'Sheet1',
+      connectionString: 'googlesheets://sp_err',
+    });
+    assert.equal(sheetsDescribed.source, 'database');
+    assert.equal(sheetsDescribed.schema, 'googlesheets');
+
+    const health = await databaseTool.execute({
+      action: 'health',
+      connectionString: 'googlesheets://sp_err;apiKey=secret',
+    });
+    assert.equal(health.connected, false);
+    assert.doesNotMatch(health.error, /AIzaSecretKey123/);
+    assert.match(health.error, /primaryKey=id/);
+  } finally {
+    if (originalModule) require.cache[adaptersPath] = originalModule;
+    else delete require.cache[adaptersPath];
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

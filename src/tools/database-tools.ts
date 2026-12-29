@@ -1,4 +1,5 @@
 import { describeColumns, isGoogleSheetsAdapter, parseTableReference, safeSheetTabName } from './describe-table';
+import { detectDialectFromConnectionString } from './query-tools';
 import { assertSelectQuery } from './select-query';
 import { z } from 'zod';
 import type { Tool } from './tool-types';
@@ -146,6 +147,7 @@ function sanitizeConnectionError(err: unknown): string {
   return message
     .replace(/(:\/\/[^@/\s]*:)[^\s/]*@/g, '$1••••••••@')
     .replace(/((?:password|pwd|privateKey|apiKey|token|accessToken|refreshToken|clientSecret|authToken|secret)=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;&\s]*)/gi, '$1••••••••')
+    .replace(/((?:^|[?;&\s])key=)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^;&\s]*)/gi, '$1••••••••')
     .replace(/(Bearer\s+)\S+/gi, '$1••••••••');
 }
 
@@ -310,14 +312,19 @@ async function listAdapterVectorCollections(adapter: any): Promise<{ collections
   return { collections: [], provider, vectorOnly };
 }
 
-function defaultSchemaForAdapter(adapter: any): string {
-  if (isGoogleSheetsAdapter(adapter)) return 'googlesheets';
-  switch (adapter?.dialect) {
+function defaultSchemaForDialect(dialect?: string, connectionString?: string): string {
+  if (connectionString && /^googlesheets:/i.test(connectionString.trim())) return 'googlesheets';
+  switch (dialect) {
     case 'postgres': return 'public';
     case 'sqlite': return 'main';
     case 'mysql': return 'mysql';
     default: return 'dbo';
   }
+}
+
+function defaultSchemaForAdapter(adapter: any): string {
+  if (isGoogleSheetsAdapter(adapter)) return 'googlesheets';
+  return defaultSchemaForDialect(adapter?.dialect);
 }
 
 function createAdapter(connectionString: string): DatabaseAdapter {
@@ -527,7 +534,11 @@ export const databaseTool: Tool = {
       case 'describe': {
         const rawTableName = input.tableName || '';
         const parsed = parseTableReference(rawTableName, input.schema);
-        const safeSchema = parsed.schema ?? 'dbo';
+        const inferredDialect = detectDialectFromConnectionString(connectionString)
+          ?? (connectionString && /^googlesheets:/i.test(connectionString.trim()) ? 'googlesheets' : undefined);
+        const inferredDefaultSchema = defaultSchemaForDialect(inferredDialect, connectionString);
+        const safeSchema = parsed.schema ?? inferredDefaultSchema;
+        const implicitSchemas = new Set(['dbo', 'public', inferredDefaultSchema]);
         const qualifiedInput = parsed.schema ? `${parsed.schema}.${parsed.table}`.toLowerCase() : undefined;
 
         // Try reading from generated client metadata when no custom schemaPath overrides it.
@@ -541,7 +552,7 @@ export const databaseTool: Tool = {
                 if (tblParsed.schema) {
                   return `${tblParsed.schema}.${tblParsed.table}`.toLowerCase() === qualifiedInput;
                 }
-                return ['dbo', 'public'].includes(parsed.schema!.toLowerCase())
+                return implicitSchemas.has(parsed.schema!.toLowerCase())
                   && tblParsed.table.toLowerCase() === parsed.table.toLowerCase();
               }
               return tblParsed.table.toLowerCase() === parsed.table.toLowerCase();
@@ -581,13 +592,13 @@ export const databaseTool: Tool = {
 
         // Fall back to project .an5 schema files when present.
         if (resolveSchemaDir(context?.schemaPath)) {
-          const models = await parseModels(context?.schemaPath).catch(() => []);
+          const models = await parseModels(context?.schemaPath, inferredDialect).catch(() => []);
           const matched = models.find((m) => {
             if (m.name.toLowerCase() === rawTableName.trim().toLowerCase()) return true;
             const tblName = (m.tableName || '').toLowerCase();
             if (qualifiedInput) {
               if (m.schema) return `${m.schema}.${m.tableName || ''}`.toLowerCase() === qualifiedInput;
-              return ['dbo', 'public'].includes(parsed.schema!.toLowerCase()) && tblName === parsed.table.toLowerCase();
+              return implicitSchemas.has(parsed.schema!.toLowerCase()) && tblName === parsed.table.toLowerCase();
             }
             return tblName === parsed.table.toLowerCase();
           });
@@ -605,7 +616,7 @@ export const databaseTool: Tool = {
             return {
               action: 'describe' as const,
               tableName: matched.tableName || parsed.table,
-              schema: input.schema ?? matched.schema ?? parsed.schema ?? 'dbo',
+              schema: input.schema ?? ((matched.schema || undefined) ?? parsed.schema ?? inferredDefaultSchema),
               source: 'schema' as const,
               columns,
               indexes: pkFields.length
