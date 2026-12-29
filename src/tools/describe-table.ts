@@ -28,13 +28,21 @@ export function parseTableReference(rawTable: string, explicitSchema?: string): 
   return { table, ...(resolvedSchema ? { schema: resolvedSchema } : {}) };
 }
 
-function isGoogleSheetsAdapter(adapter: any): boolean {
+export function isGoogleSheetsAdapter(adapter: any): boolean {
   return (
     adapter?.dialect === 'googlesheets'
     || (typeof adapter?.readRange === 'function'
       && typeof adapter?.listSheets === 'function'
       && typeof adapter?.config?.spreadsheetId === 'string')
   );
+}
+
+export function safeSheetTabName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 255 || /[\r\n\0]/.test(trimmed)) {
+    throw new Error(`Invalid table or collection name "${name}".`);
+  }
+  return trimmed;
 }
 
 function escapeSheetTabName(name: string): string {

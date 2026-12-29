@@ -1,4 +1,4 @@
-import { describeColumns, parseTableReference } from './describe-table';
+import { describeColumns, isGoogleSheetsAdapter, parseTableReference, safeSheetTabName } from './describe-table';
 import { assertSelectQuery } from './select-query';
 import { z } from 'zod';
 import type { Tool } from './tool-types';
@@ -31,6 +31,7 @@ export interface DatabaseAdapter {
   exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]>;
   describe?(table: string, schema?: string): Promise<any[]>;
   describeIndexes?(table: string, schema?: string): Promise<TableIndexInfo[]>;
+  describeTable?(table: string, schema?: string): Promise<{ columns: any[]; indexes: TableIndexInfo[]; resolvedSchema?: string }>;
   vectorSearch?(params: VectorSearchParams): Promise<{ rows: Record<string, unknown>[]; provider: string; vectorOnly: boolean }>;
   listCollections?(): Promise<{ collections: string[]; provider: string; vectorOnly: boolean }>;
   version(): Promise<{ version: string; dbName: string }>;
@@ -309,6 +310,16 @@ async function listAdapterVectorCollections(adapter: any): Promise<{ collections
   return { collections: [], provider, vectorOnly };
 }
 
+function defaultSchemaForAdapter(adapter: any): string {
+  if (isGoogleSheetsAdapter(adapter)) return 'googlesheets';
+  switch (adapter?.dialect) {
+    case 'postgres': return 'public';
+    case 'sqlite': return 'main';
+    case 'mysql': return 'mysql';
+    default: return 'dbo';
+  }
+}
+
 function createAdapter(connectionString: string): DatabaseAdapter {
   const { createAn5Adapter } = require('@an5/adapters');
   // Each operation owns its connection, including cleanup after failed queries.
@@ -321,23 +332,34 @@ function createAdapter(connectionString: string): DatabaseAdapter {
       await adapter.$disconnect().catch(() => undefined);
     }
   };
+  const inspectColumns = async (adapter: any, table: string, schema?: string) => {
+    if (isVectorOnlyAdapter(adapter)) {
+      throw new Error(`Table introspection is unsupported for vector-only provider "${adapter.dialect}".`);
+    }
+    return describeColumns(adapter, table, schema);
+  };
+  const inspectIndexes = async (adapter: any, table: string, schema?: string) => {
+    if (isVectorOnlyAdapter(adapter) || isGoogleSheetsAdapter(adapter)) {
+      return [];
+    }
+    return describeTableIndexes(adapter, table, schema);
+  };
   return {
     exec: (q, p) => run(adapter => adapter.exec(q, p)),
-    describe: (table, schema) => run(async adapter => {
-      if (adapter?.vectorStoreOnly === true || adapter?.nbaseOnly === true) {
-        throw new Error(`Table introspection is unsupported for vector-only provider "${adapter.dialect}".`);
-      }
-      return describeColumns(adapter, table, schema);
-    }),
-    describeIndexes: (table, schema) => run(async adapter => {
-      if (adapter?.vectorStoreOnly === true || adapter?.nbaseOnly === true) {
-        return [];
-      }
-      return describeTableIndexes(adapter, table, schema);
+    describe: (table, schema) => run(adapter => inspectColumns(adapter, table, schema)),
+    describeIndexes: (table, schema) => run(adapter => inspectIndexes(adapter, table, schema)),
+    describeTable: (table, schema) => run(async adapter => {
+      const columns = await inspectColumns(adapter, table, schema);
+      const indexes = await inspectIndexes(adapter, table, schema);
+      return {
+        columns,
+        indexes,
+        resolvedSchema: schema ?? defaultSchemaForAdapter(adapter),
+      };
     }),
     version: () => run(async adapter => {
       const dialect = typeof adapter?.dialect === 'string' ? adapter.dialect : undefined;
-      if (adapter?.vectorStoreOnly === true || adapter?.nbaseOnly === true) {
+      if (isVectorOnlyAdapter(adapter)) {
         if (typeof adapter.$vectorHealth === 'function') {
           const health = await adapter.$vectorHealth();
           if (!health?.ok) {
@@ -350,7 +372,10 @@ function createAdapter(connectionString: string): DatabaseAdapter {
         }
         return { version: String(dialect || 'vector'), dbName: 'vector-store' };
       }
-      if (dialect === 'googlesheets' || (typeof adapter?.listSheets === 'function' && typeof adapter?.config?.spreadsheetId === 'string')) {
+      if (isGoogleSheetsAdapter(adapter)) {
+        if (typeof adapter?.listSheets === 'function') {
+          await adapter.listSheets();
+        }
         const sheetId = adapter?.config?.spreadsheetId || 'Google Sheets';
         return { version: 'googlesheets', dbName: String(sheetId) };
       }
@@ -367,12 +392,14 @@ function createAdapter(connectionString: string): DatabaseAdapter {
     }),
     vectorSearch: (params) => run(async adapter => {
       const vectorOnly = isVectorOnlyAdapter(adapter);
-      const table = safeVectorIdent(String(params.tableName || '').trim(), vectorOnly);
+      const sheets = isGoogleSheetsAdapter(adapter);
+      const rawTable = String(params.tableName || '');
+      const table = sheets ? safeSheetTabName(rawTable) : safeVectorIdent(rawTable.trim(), vectorOnly);
       const args = buildAgentVectorSearchArgs(params, vectorOnly, table);
       const rows = await adapter.table(table).vectorSearch(args);
       const nbase = typeof adapter?.nbaseClient === 'function' ? adapter.nbaseClient() : null;
       const store = typeof adapter?.vectorStore === 'function' ? adapter.vectorStore() : null;
-      const provider = String(nbase ? 'nbase' : store?.provider || adapter?.dialect || 'unknown');
+      const provider = String(sheets ? 'googlesheets' : nbase ? 'nbase' : store?.provider || adapter?.dialect || 'unknown');
       return {
         rows: Array.isArray(rows) ? rows : [],
         provider,
@@ -601,18 +628,21 @@ export const databaseTool: Tool = {
         }
         try {
           const adapter = createAdapter(connectionString);
-          const [columns, indexes] = await Promise.all([
-            adapter.describe!(parsed.table, parsed.schema),
-            adapter.describeIndexes ? adapter.describeIndexes(parsed.table, parsed.schema) : Promise.resolve([]),
-          ]);
+          const described = adapter.describeTable
+            ? await adapter.describeTable(parsed.table, parsed.schema)
+            : {
+                columns: await adapter.describe!(parsed.table, parsed.schema),
+                indexes: adapter.describeIndexes ? await adapter.describeIndexes(parsed.table, parsed.schema) : [],
+                resolvedSchema: parsed.schema ?? safeSchema,
+              };
           return {
             action: 'describe' as const,
             tableName: parsed.table,
-            schema: safeSchema,
+            schema: described.resolvedSchema ?? safeSchema,
             source: 'database' as const,
             adapter: 'an5Adapters',
-            columns,
-            ...(indexes.length > 0 ? { indexes } : {}),
+            columns: described.columns,
+            ...(described.indexes.length > 0 ? { indexes: described.indexes } : {}),
           };
         } catch (err: any) {
           return {
@@ -649,7 +679,11 @@ export const databaseTool: Tool = {
         }
         try {
           // Validate vector/text/option inputs before opening a connection.
-          safeVectorIdent(rawTable, true);
+          if (/^googlesheets:/i.test(connectionString.trim())) {
+            safeSheetTabName(rawTable);
+          } else {
+            safeVectorIdent(rawTable, true);
+          }
           buildAgentVectorSearchArgs(input, false, rawTable);
           const adapter = createAdapter(connectionString);
           const start = Date.now();

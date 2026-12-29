@@ -118,12 +118,21 @@ test('database(health) checks external vector stores and metadata parser preserv
   const originalFetch = global.fetch;
   try {
     global.fetch = async (url) => {
-      if (String(url).includes('healthy-nbase')) {
+      const target = String(url);
+      if (target.includes('healthy-nbase')) {
         return {
           ok: true,
           status: 200,
           headers: new Map([['content-type', 'application/json']]),
           async text() { return JSON.stringify({ status: 'ok' }); },
+        };
+      }
+      if (target.includes('sheets.googleapis.com') && target.includes('sp_agent_health')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['content-type', 'application/json']]),
+          async text() { return JSON.stringify({ sheets: [{ properties: { title: 'Sheet1', sheetId: 0 } }] }); },
         };
       }
       return {
@@ -585,21 +594,38 @@ test('describeColumns and database(describe) resolve PostgreSQL UDT_NAME types a
 
   const adaptersPath = require.resolve('@an5/adapters');
   const originalModule = require.cache[adaptersPath];
+  let adapterInstances = 0;
+  let sheetsHealthShouldFail = false;
+  let searchedTable = '';
   require.cache[adaptersPath] = {
     id: adaptersPath,
     filename: adaptersPath,
     loaded: true,
     exports: {
       createAn5Adapter() {
+        adapterInstances += 1;
         return {
           dialect: 'googlesheets',
           config: { spreadsheetId: 'sp_live_desc' },
           async $connect() {},
           async $disconnect() {},
-          async listSheets() { return ['Leads']; },
+          async listSheets() {
+            if (sheetsHealthShouldFail) {
+              throw new Error('Request failed with Bearer secret_oauth_tok');
+            }
+            return ['Leads', "Customer Orders'26"];
+          },
           async readRange(range) {
             ranges.push(range);
             return [['id', 'full_name', 'score']];
+          },
+          table(name) {
+            searchedTable = name;
+            return {
+              async vectorSearch() {
+                return [{ id: 's1', distance: 0.1 }];
+              },
+            };
           },
         };
       },
@@ -614,13 +640,88 @@ test('describeColumns and database(describe) resolve PostgreSQL UDT_NAME types a
     });
     assert.equal(described.error, undefined);
     assert.equal(described.source, 'database');
+    assert.equal(described.schema, 'googlesheets');
     assert.equal(described.tableName, 'Leads');
+    assert.equal(adapterInstances, 1);
     assert.deepEqual(described.columns, [
       { name: 'id', type: 'string', isNullable: false, isPrimaryKey: true },
       { name: 'full_name', type: 'string', isNullable: true, isPrimaryKey: false },
       { name: 'score', type: 'string', isNullable: true, isPrimaryKey: false },
     ]);
     assert.equal(ranges.includes('Leads!A1:ZZ1'), true);
+
+    const healthySheets = await databaseTool.execute({
+      action: 'health',
+      connectionString: 'googlesheets://sp_live_desc;apiKey=test_key',
+    });
+    assert.equal(healthySheets.connected, true, healthySheets.error);
+    assert.equal(healthySheets.serverVersion, 'googlesheets');
+
+    sheetsHealthShouldFail = true;
+    const failedSheets = await databaseTool.execute({
+      action: 'health',
+      connectionString: 'googlesheets://sp_live_desc;apiKey=test_key',
+    });
+    assert.equal(failedSheets.connected, false);
+    assert.equal(failedSheets.error.includes('secret_oauth_tok'), false);
+    assert.match(failedSheets.error, /Bearer ••••••••/);
+
+    const vecSheets = await databaseTool.execute({
+      action: 'vector_search',
+      connectionString: 'googlesheets://sp_live_desc;apiKey=test_key',
+      tableName: "Customer Orders'26",
+      vector: [0.5, 0.5],
+      take: 3,
+    });
+    assert.equal(vecSheets.success, true, vecSheets.error);
+    assert.equal(vecSheets.provider, 'googlesheets');
+    assert.equal(searchedTable, "Customer Orders'26");
+  } finally {
+    if (originalModule) require.cache[adaptersPath] = originalModule;
+    else delete require.cache[adaptersPath];
+  }
+});
+
+test('database(describe) uses a single connection and returns PostgreSQL public schema by default', async () => {
+  const adaptersPath = require.resolve('@an5/adapters');
+  const originalModule = require.cache[adaptersPath];
+  let connectCount = 0;
+  let disconnectCount = 0;
+  require.cache[adaptersPath] = {
+    id: adaptersPath,
+    filename: adaptersPath,
+    loaded: true,
+    exports: {
+      createAn5Adapter() {
+        return {
+          dialect: 'postgres',
+          async $connect() { connectCount += 1; },
+          async $disconnect() { disconnectCount += 1; },
+          async exec(sql) {
+            if (sql.includes('INFORMATION_SCHEMA.COLUMNS')) {
+              return [{ name: 'id', type: 'uuid', nullable: 'NO', primary_key: 1 }];
+            }
+            if (sql.includes('pg_index')) {
+              return [{ index_name: 'ix_docs_id', is_unique: true, is_primary_key: true, column_name: 'id' }];
+            }
+            return [];
+          },
+        };
+      },
+    },
+  };
+
+  try {
+    const described = await databaseTool.execute({
+      action: 'describe',
+      connectionString: 'postgres://u:p@localhost:5432/app',
+      tableName: 'docs',
+    });
+    assert.equal(described.source, 'database');
+    assert.equal(described.schema, 'public');
+    assert.equal(described.indexes[0].name, 'ix_docs_id');
+    assert.equal(connectCount, 1);
+    assert.equal(disconnectCount, 1);
   } finally {
     if (originalModule) require.cache[adaptersPath] = originalModule;
     else delete require.cache[adaptersPath];
