@@ -542,3 +542,87 @@ test('describeColumns, describeTableIndexes, and error redaction handle PG searc
     else delete require.cache[adaptersPath];
   }
 });
+
+test('describeColumns and database(describe) resolve PostgreSQL UDT_NAME types and Google Sheets headers', async () => {
+  const capturedPg = [];
+  const pgStub = {
+    dialect: 'postgres',
+    async exec(sql, params) {
+      capturedPg.push({ sql, params });
+      return [
+        { name: 'id', type: 'uuid', nullable: 'NO', primary_key: 1 },
+        { name: 'embedding', type: 'vector', nullable: 'YES', primary_key: 0 },
+        { name: 'tags', type: '_text', nullable: 'YES', primary_key: 0 },
+      ];
+    },
+  };
+  const pgCols = await describeColumns(pgStub, 'documents');
+  assert.match(capturedPg[0].sql, /UDT_NAME/);
+  assert.equal(pgCols.find((c) => c.name === 'embedding').type, 'vector');
+  assert.equal(pgCols.find((c) => c.name === 'tags').type, '_text');
+
+  const ranges = [];
+  const sheetsStub = {
+    config: { spreadsheetId: 'sp_meta_test' },
+    async listSheets() {
+      return ["Customer Orders'26", 'Empty Sheet'];
+    },
+    async readRange(range) {
+      ranges.push(range);
+      if (range.startsWith("'Empty Sheet'")) return [];
+      return [['id', 'email', '  embedding  ', '']];
+    },
+  };
+  const sheetCols = await describeColumns(sheetsStub, "Customer Orders'26");
+  assert.equal(ranges[0], "'Customer Orders''26'!A1:ZZ1");
+  assert.deepEqual(sheetCols, [
+    { name: 'id', type: 'string', isNullable: false, isPrimaryKey: true },
+    { name: 'email', type: 'string', isNullable: true, isPrimaryKey: false },
+    { name: 'embedding', type: 'string', isNullable: true, isPrimaryKey: false },
+  ]);
+  const emptyCols = await describeColumns(sheetsStub, 'Empty Sheet');
+  assert.deepEqual(emptyCols, []);
+
+  const adaptersPath = require.resolve('@an5/adapters');
+  const originalModule = require.cache[adaptersPath];
+  require.cache[adaptersPath] = {
+    id: adaptersPath,
+    filename: adaptersPath,
+    loaded: true,
+    exports: {
+      createAn5Adapter() {
+        return {
+          dialect: 'googlesheets',
+          config: { spreadsheetId: 'sp_live_desc' },
+          async $connect() {},
+          async $disconnect() {},
+          async listSheets() { return ['Leads']; },
+          async readRange(range) {
+            ranges.push(range);
+            return [['id', 'full_name', 'score']];
+          },
+        };
+      },
+    },
+  };
+
+  try {
+    const described = await databaseTool.execute({
+      action: 'describe',
+      connectionString: 'googlesheets://sp_live_desc;apiKey=test_key',
+      tableName: 'Leads',
+    });
+    assert.equal(described.error, undefined);
+    assert.equal(described.source, 'database');
+    assert.equal(described.tableName, 'Leads');
+    assert.deepEqual(described.columns, [
+      { name: 'id', type: 'string', isNullable: false, isPrimaryKey: true },
+      { name: 'full_name', type: 'string', isNullable: true, isPrimaryKey: false },
+      { name: 'score', type: 'string', isNullable: true, isPrimaryKey: false },
+    ]);
+    assert.equal(ranges.includes('Leads!A1:ZZ1'), true);
+  } finally {
+    if (originalModule) require.cache[adaptersPath] = originalModule;
+    else delete require.cache[adaptersPath];
+  }
+});

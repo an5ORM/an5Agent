@@ -28,9 +28,40 @@ export function parseTableReference(rawTable: string, explicitSchema?: string): 
   return { table, ...(resolvedSchema ? { schema: resolvedSchema } : {}) };
 }
 
-/** Read column metadata through the adapter's supported raw-query API. */
+function isGoogleSheetsAdapter(adapter: any): boolean {
+  return (
+    adapter?.dialect === 'googlesheets'
+    || (typeof adapter?.readRange === 'function'
+      && typeof adapter?.listSheets === 'function'
+      && typeof adapter?.config?.spreadsheetId === 'string')
+  );
+}
+
+function escapeSheetTabName(name: string): string {
+  return name.includes(' ') || /[^\w]/.test(name) ? `'${name.replace(/'/g, "''")}'` : name;
+}
+
+/** Read column metadata through the adapter's supported raw-query or Google Sheets API. */
 export async function describeColumns(adapter: any, table: string, schema?: string): Promise<any[]> {
   const parsed = parseTableReference(table, schema);
+  if (isGoogleSheetsAdapter(adapter)) {
+    if (typeof adapter?.readRange !== 'function') {
+      throw new Error('Table introspection requires readRange() on Google Sheets adapters');
+    }
+    const rows = await adapter.readRange(`${escapeSheetTabName(parsed.table)}!A1:ZZ1`);
+    if (!Array.isArray(rows) || rows.length === 0 || !Array.isArray(rows[0])) {
+      return [];
+    }
+    const headers = rows[0]
+      .map((cell: any) => String(cell ?? '').trim())
+      .filter((name: string) => name.length > 0);
+    return headers.map((name: string) => ({
+      name,
+      type: 'string',
+      isNullable: name.toLowerCase() !== 'id',
+      isPrimaryKey: name.toLowerCase() === 'id',
+    }));
+  }
   if (adapter.dialect === 'sqlite') {
     // table-valued PRAGMA accepts a bound name and cannot inject identifiers.
     const rows = await adapter.exec('SELECT * FROM pragma_table_info(@p_0)', { p_0: parsed.table });
@@ -49,7 +80,10 @@ export async function describeColumns(adapter: any, table: string, schema?: stri
         ? 'current_schema()'
         : '@p_1'
     : '@p_1';
-  const rows = await adapter.exec(`SELECT c.COLUMN_NAME AS name, c.DATA_TYPE AS type,
+  const typeExpr = adapter.dialect === 'postgres'
+    ? "CASE WHEN c.DATA_TYPE IN ('USER-DEFINED', 'ARRAY') THEN COALESCE(NULLIF(c.UDT_NAME, ''), c.DATA_TYPE) ELSE c.DATA_TYPE END"
+    : 'c.DATA_TYPE';
+  const rows = await adapter.exec(`SELECT c.COLUMN_NAME AS name, ${typeExpr} AS type,
     c.IS_NULLABLE AS nullable, c.CHARACTER_MAXIMUM_LENGTH AS max_length,
     c.COLUMN_DEFAULT AS default_value,
     CASE WHEN EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
